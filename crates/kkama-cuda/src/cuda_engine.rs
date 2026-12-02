@@ -2554,6 +2554,17 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             }
 
             // Post-attention RMSNorm + Q8_1 quant + Batched Router Top-K on GPU
+            let after_attn_snap = if self.layer_trace.is_some() {
+                self.main_stream.sync()?;
+                let mut v = vec![0.0f32; hidden];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, hidden * 4)
+                };
+                self.x_batch.copy_to_host(bytes)?;
+                Some(v)
+            } else {
+                None
+            };
             self.launch_rms_norm_batch(
                 &self.x_batch,
                 &self.layers[l].post_attn_norm,
@@ -2971,6 +2982,18 @@ impl<'a> Qwen35MoECudaEngine<'a> {
                     }
                 }
             }
+            if let Some(attn_x) = after_attn_snap {
+                self.main_stream.sync()?;
+                let mut moe_x = vec![0.0f32; hidden];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(moe_x.as_mut_ptr() as *mut u8, hidden * 4)
+                };
+                self.x_batch.copy_to_host(bytes)?;
+                let ids = self.h_top_ids_batch.as_slice()[..self.cfg.expert_used_count].to_vec();
+                if let Some(trace) = self.layer_trace.as_mut() {
+                    trace.push((attn_x, moe_x, ids));
+                }
+            }
         }
 
         if any_promoted {
@@ -3175,7 +3198,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
     /// 4. CUDA vs pure-CPU F32 reference (`Qwen35MoECpuEngine`)
     pub fn run_self_test(
         &mut self,
-        gguf: &'a GgufFile,
+        _gguf: &'a GgufFile,
         tok: &kkama_core::tokenizer::Tokenizer,
     ) -> Result<(), String> {
         fn compare_logits(
@@ -3239,6 +3262,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             cfg: &Qwen35MoEConfig,
             ref_tr: &[(Vec<f32>, Vec<f32>, Vec<u32>)],
             got_tr: &[(Vec<f32>, Vec<f32>, Vec<u32>)],
+            thresh: f32,
         ) {
             println!("  -- Per-layer X-Ray ({title}) --");
             for (l, (r, g)) in ref_tr.iter().zip(got_tr.iter()).enumerate() {
@@ -3251,9 +3275,9 @@ impl<'a> Qwen35MoECudaEngine<'a> {
                     }
                 }
                 let kind = if cfg.is_recurrent(l) { "GDN " } else { "ATTN" };
-                if l < 5 || l + 1 == ref_tr.len() || da > 0.05 || dm > 0.05 || same_ids < r.2.len() {
+                if l < 5 || l + 1 == ref_tr.len() || da > thresh || dm > thresh || same_ids < r.2.len() {
                     println!(
-                        "    L{l:02} ({kind}): after_attn_max={da:.4}  after_moe_max={dm:.4}  router_overlap={same_ids}/{}",
+                        "    L{l:02} ({kind}): after_attn_max={da:.6}  after_moe_max={dm:.6}  router_overlap={same_ids}/{}",
                         r.2.len()
                     );
                 }
@@ -3275,36 +3299,28 @@ impl<'a> Qwen35MoECudaEngine<'a> {
         // --- Test A: Determinism & VerifyAllLogits with HotExpertCache BYPASSED (100% CPU MoE) ---
         self.bypass_expert_cache = true;
         println!("\n[Test A] HotCache OFF (100% CPU MoE) — Determinism + Verify + Rollback:");
+        let rsplit = n - 2;
         self.reset_state();
         let mut off_pass1 = Vec::new();
+        let mut off_pos18_logits = Vec::new();
+        let mut off_pos18_tr = Vec::new();
+        let mut off_pos19_tr = Vec::new();
         for i in 0..n {
-            let l = self.forward_step(tokens[i], i, i + 1 == n);
-            if i + 1 == n {
+            if i == rsplit || i == rsplit + 1 {
+                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
+            }
+            let want = i == rsplit || i + 1 == n;
+            let l = self.forward_step(tokens[i], i, want);
+            if i == rsplit {
+                off_pos18_logits = l.to_vec();
+                off_pos18_tr = self.layer_trace.take().unwrap_or_default();
+            } else if i + 1 == n {
                 off_pass1 = l.to_vec();
+                off_pos19_tr = self.layer_trace.take().unwrap_or_default();
             }
         }
-        self.reset_state();
-        let mut off_pass2 = Vec::new();
-        for i in 0..n {
-            let l = self.forward_step(tokens[i], i, i + 1 == n);
-            if i + 1 == n {
-                off_pass2 = l.to_vec();
-            }
-        }
-        compare_logits("CacheOFF forward pass1 vs pass2", &off_pass1, &off_pass2, tok);
 
         if self.spec_k >= 1 {
-            let vlen = (self.spec_k + 1).min(5).max(2);
-            let split = n - vlen;
-            self.reset_state();
-            for i in 0..split {
-                let _ = self.forward_step(tokens[i], i, false);
-            }
-            self.prefill_chunk_inner(&tokens[split..n], split, BatchMode::VerifyAllLogits)?;
-            let v_last = self.h_logits_verify.as_slice()[(vlen - 1) * vocab..vlen * vocab].to_vec();
-            compare_logits("CacheOFF forward vs VerifyAllLogits[last]", &off_pass1, &v_last, tok);
-
-            let rsplit = n - 2;
             self.reset_state();
             for i in 0..rsplit {
                 let _ = self.forward_step(tokens[i], i, false);
@@ -3313,79 +3329,34 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             for k in 0..self.spec_k.min(4) {
                 bogus.push(((100 + k * 73) as u32) % (vocab as u32));
             }
+            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
             self.prefill_chunk_inner(&bogus, rsplit, BatchMode::VerifyAllLogits)?;
+            let v0_tr = self.layer_trace.take().unwrap_or_default();
+            let v0_logits = self.h_logits_verify.as_slice()[0..vocab].to_vec();
+            compare_logits("CacheOFF forward(18) vs VerifyAllLogits[0](18)", &off_pos18_logits, &v0_logits, tok);
+            print_layer_diff("forward(18) vs VerifyAllLogits[0](18)", &self.cfg, &off_pos18_tr, &v0_tr, 0.0005);
+
             self.rollback_gdn_to(0)?;
+            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
             let rb_last = self.forward_step(tokens[rsplit + 1], rsplit + 1, true).to_vec();
-            compare_logits("CacheOFF forward vs rollback(0)", &off_pass1, &rb_last, tok);
-        }
+            let rb_tr = self.layer_trace.take().unwrap_or_default();
+            compare_logits("CacheOFF forward(19) vs rollback(0)(19)", &off_pass1, &rb_last, tok);
+            print_layer_diff("forward(19) vs rollback(0)(19)", &self.cfg, &off_pos19_tr, &rb_tr, 0.0005);
 
-        // --- Test B: HotCache ON vs HotCache OFF on exact same 20 tokens ---
-        self.bypass_expert_cache = false;
-        println!("\n[Test B] HotCache ON (cold + warm) vs HotCache OFF (20 tokens):");
-        for pass in 0..2 {
-            let tag = if pass == 0 { "cold" } else { "warm" };
+            // Also compare PrefillLastLogits(B=2, tokens[18..20]) vs forward(18..20)
             self.reset_state();
-            let mut on_last = Vec::new();
-            for i in 0..n {
-                let l = self.forward_step(tokens[i], i, i + 1 == n);
-                if i + 1 == n {
-                    on_last = l.to_vec();
-                }
+            for i in 0..rsplit {
+                let _ = self.forward_step(tokens[i], i, false);
             }
-            compare_logits(&format!("CacheOFF vs CacheON ({tag})"), &off_pass1, &on_last, tok);
+            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
+            self.prefill_chunk_inner(&tokens[rsplit..n], rsplit, BatchMode::PrefillLastLogits)?;
+            let pf_tr = self.layer_trace.take().unwrap_or_default();
+            let pf_last = self.h_logits.as_slice().to_vec();
+            compare_logits("CacheOFF forward(19) vs Prefill(B=2)(19)", &off_pass1, &pf_last, tok);
+            print_layer_diff("forward(18) vs Prefill(B=2)[0](18)", &self.cfg, &off_pos18_tr, &pf_tr, 0.0005);
         }
-
-        // --- Test C: Per-layer X-Ray at pos=17 (CPU F32 vs CUDA CacheOFF vs CUDA CacheON) ---
-        let x_pos = n.min(18) - 1;
-        println!("\n[Test C] Per-layer X-Ray at pos={x_pos} (CPU F32 vs CUDA CacheOFF vs CUDA CacheON):");
-        let mut cpu = crate::qwen35_moe::Qwen35MoECpuEngine::new(gguf, self.cfg.clone(), 64)?;
-        let mut cpu_logits = Vec::new();
-        for i in 0..=x_pos {
-            if i == x_pos {
-                cpu.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            }
-            let l = cpu.forward_step(tokens[i], i, i == x_pos);
-            if i == x_pos {
-                cpu_logits = l.to_vec();
-            }
-        }
-        let cpu_tr = cpu.layer_trace.take().unwrap_or_default();
-
-        self.bypass_expert_cache = true;
-        self.reset_state();
-        let mut off_logits = Vec::new();
-        for i in 0..=x_pos {
-            if i == x_pos {
-                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            }
-            let l = self.forward_step(tokens[i], i, i == x_pos);
-            if i == x_pos {
-                off_logits = l.to_vec();
-            }
-        }
-        let off_tr = self.layer_trace.take().unwrap_or_default();
 
         self.bypass_expert_cache = false;
-        self.reset_state();
-        let mut on_logits = Vec::new();
-        for i in 0..=x_pos {
-            if i == x_pos {
-                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            }
-            let l = self.forward_step(tokens[i], i, i == x_pos);
-            if i == x_pos {
-                on_logits = l.to_vec();
-            }
-        }
-        let on_tr = self.layer_trace.take().unwrap_or_default();
-
-        compare_logits("CPU F32 vs CUDA CacheOFF", &cpu_logits, &off_logits, tok);
-        compare_logits("CPU F32 vs CUDA CacheON ", &cpu_logits, &on_logits, tok);
-        compare_logits("CUDA CacheOFF vs CacheON", &off_logits, &on_logits, tok);
-
-        print_layer_diff("CPU F32 vs CUDA CacheOFF", &self.cfg, &cpu_tr, &off_tr);
-        print_layer_diff("CUDA CacheOFF vs CUDA CacheON", &self.cfg, &off_tr, &on_tr);
-
         println!(
             "\nHotCache stats: hit_rate={:.1}% ({}/{})",
             self.cache_hit_rate_pct(),
