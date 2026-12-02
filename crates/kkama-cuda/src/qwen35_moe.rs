@@ -476,6 +476,7 @@ pub struct Qwen35MoECpuEngine<'a> {
     x: Vec<f32>,
     x_norm: Vec<f32>,
     logits: Vec<f32>,
+    pub layer_trace: Option<Vec<(Vec<f32>, Vec<f32>, Vec<u32>)>>,
 }
 
 impl<'a> Qwen35MoECpuEngine<'a> {
@@ -616,6 +617,7 @@ impl<'a> Qwen35MoECpuEngine<'a> {
             v_cache,
             conv_states,
             ssm_states,
+            layer_trace: None,
         })
     }
 
@@ -913,6 +915,11 @@ impl<'a> Qwen35MoECpuEngine<'a> {
             for i in 0..hidden {
                 self.x[i] += attn_delta[i];
             }
+            let after_attn_snap = if self.layer_trace.is_some() {
+                Some(self.x.clone())
+            } else {
+                None
+            };
 
             // Post-attention RMSNorm -> Sparse MoE + Gated Shared Expert
             rms_norm(&self.x, &layer.post_attn_norm, &mut self.x_norm, eps);
@@ -976,6 +983,10 @@ impl<'a> Qwen35MoECpuEngine<'a> {
 
             for i in 0..hidden {
                 self.x[i] += moe_out[i] + sh_scale * sh_down[i];
+            }
+            if let (Some(trace), Some(attn_x)) = (self.layer_trace.as_mut(), after_attn_snap) {
+                let ids: Vec<u32> = topk.iter().map(|&(id, _)| id as u32).collect();
+                trace.push((attn_x, self.x.clone(), ids));
             }
         }
 

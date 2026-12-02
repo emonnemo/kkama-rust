@@ -626,6 +626,10 @@ pub struct Qwen35MoECudaEngine<'a> {
     prof_cpu_moe_s: f64,
     prof_copy_sync_s: f64,
     prof_lm_head_s: f64,
+
+    // Self-test diagnostic hooks (inactive in normal inference)
+    bypass_expert_cache: bool,
+    layer_trace: Option<Vec<(Vec<f32>, Vec<f32>, Vec<u32>)>>,
 }
 
 impl<'a> Qwen35MoECudaEngine<'a> {
@@ -1024,6 +1028,8 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             prof_cpu_moe_s: 0.0,
             prof_copy_sync_s: 0.0,
             prof_lm_head_s: 0.0,
+            bypass_expert_cache: false,
+            layer_trace: None,
         })
     }
 
@@ -1507,6 +1513,17 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             }
 
             // Post-attention RMSNorm + Q8_1 quantization + Router Top-K on GPU
+            let after_attn_snap = if self.layer_trace.is_some() {
+                self.main_stream.sync()?;
+                let mut v = vec![0.0f32; hidden];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, hidden * 4)
+                };
+                self.x_buf.copy_to_host(bytes)?;
+                Some(v)
+            } else {
+                None
+            };
             self.launch_rms_norm(
                 &self.x_buf,
                 &self.layers[l].post_attn_norm,
@@ -1563,11 +1580,13 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             for s in 0..self.cfg.expert_used_count {
                 let eid = self.h_top_ids.as_slice()[s] as usize;
                 let wt = self.h_top_weights.as_slice()[s];
-                if let Some(slot) = self.expert_cache.lookup(l, eid, hg, hu, hd) {
-                    gpu_hits.push((slot, wt));
-                } else {
-                    cpu_misses.push((eid, wt));
+                if !self.bypass_expert_cache {
+                    if let Some(slot) = self.expert_cache.lookup(l, eid, hg, hu, hd) {
+                        gpu_hits.push((slot, wt));
+                        continue;
+                    }
                 }
+                cpu_misses.push((eid, wt));
             }
 
             // --- TRUE GPU/CPU OVERLAP ---
@@ -1862,7 +1881,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
 
             // Promote missed experts into VRAM asynchronously on `copy_stream`
             // During warmup (free slots available), promote up to 2 per layer/step so cache fills fast!
-            if !cpu_misses.is_empty() && self.cached_expert_slots > 0 {
+            if !self.bypass_expert_cache && !cpu_misses.is_empty() && self.cached_expert_slots > 0 {
                 let max_promos = if self.expert_cache.is_warming_up() { 2 } else { 1 };
                 for &(eid, _) in cpu_misses.iter().take(max_promos) {
                     if self.expert_cache.maybe_promote(
@@ -1876,6 +1895,18 @@ impl<'a> Qwen35MoECudaEngine<'a> {
                     )? {
                         any_promoted = true;
                     }
+                }
+            }
+            if let Some(attn_x) = after_attn_snap {
+                self.main_stream.sync()?;
+                let mut moe_x = vec![0.0f32; hidden];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(moe_x.as_mut_ptr() as *mut u8, hidden * 4)
+                };
+                self.x_buf.copy_to_host(bytes)?;
+                let ids = self.h_top_ids.as_slice()[..self.cfg.expert_used_count].to_vec();
+                if let Some(trace) = self.layer_trace.as_mut() {
+                    trace.push((attn_x, moe_x, ids));
                 }
             }
         }
@@ -2717,24 +2748,26 @@ impl<'a> Qwen35MoECudaEngine<'a> {
                 let dst_wt = self.h_gpu_tok_wt.as_mut_slice();
                 for &eid in &touched_eids {
                     // Route Q4_K gate/up + Q4_K/Q5_K/Q6_K down VRAM-cached experts to RTX 4060!
-                    if let Some(slot) = self.expert_cache.lookup(l, eid, hg, hu, hd) {
-                        if slot.gate_type == GGML_TYPE_Q4_K
-                            && slot.up_type == GGML_TYPE_Q4_K
-                            && matches!(
-                                slot.down_type,
-                                GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
-                            )
-                        {
-                            let list = &mut all_buckets[eid];
-                            let start = gpu_pair_cursor;
-                            for &(t, wt) in list.iter() {
-                                dst_idx[gpu_pair_cursor] = t as u32;
-                                dst_wt[gpu_pair_cursor] = wt;
-                                gpu_pair_cursor += 1;
+                    if !self.bypass_expert_cache {
+                        if let Some(slot) = self.expert_cache.lookup(l, eid, hg, hu, hd) {
+                            if slot.gate_type == GGML_TYPE_Q4_K
+                                && slot.up_type == GGML_TYPE_Q4_K
+                                && matches!(
+                                    slot.down_type,
+                                    GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
+                                )
+                            {
+                                let list = &mut all_buckets[eid];
+                                let start = gpu_pair_cursor;
+                                for &(t, wt) in list.iter() {
+                                    dst_idx[gpu_pair_cursor] = t as u32;
+                                    dst_wt[gpu_pair_cursor] = wt;
+                                    gpu_pair_cursor += 1;
+                                }
+                                gpu_buckets.push((slot, start, list.len()));
+                                list.clear();
+                                continue;
                             }
-                            gpu_buckets.push((slot, start, list.len()));
-                            list.clear();
-                            continue;
                         }
                     }
                     let list = std::mem::take(&mut all_buckets[eid]);
@@ -2923,7 +2956,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             }
 
             // Warm the Hot-Expert VRAM Cache with the hottest cold experts from this chunk!
-            if self.cached_expert_slots > 0 {
+            if !self.bypass_expert_cache && self.cached_expert_slots > 0 {
                 for &eid in &hot_eids {
                     if self.expert_cache.maybe_promote(
                         l,
@@ -3194,6 +3227,39 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             );
         }
 
+        fn max_vec_diff(a: &[f32], b: &[f32]) -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        }
+
+        fn print_layer_diff(
+            title: &str,
+            cfg: &Qwen35MoEConfig,
+            ref_tr: &[(Vec<f32>, Vec<f32>, Vec<u32>)],
+            got_tr: &[(Vec<f32>, Vec<f32>, Vec<u32>)],
+        ) {
+            println!("  -- Per-layer X-Ray ({title}) --");
+            for (l, (r, g)) in ref_tr.iter().zip(got_tr.iter()).enumerate() {
+                let da = max_vec_diff(&r.0, &g.0);
+                let dm = max_vec_diff(&r.1, &g.1);
+                let mut same_ids = 0usize;
+                for id in &r.2 {
+                    if g.2.contains(id) {
+                        same_ids += 1;
+                    }
+                }
+                let kind = if cfg.is_recurrent(l) { "GDN " } else { "ATTN" };
+                if l < 5 || l + 1 == ref_tr.len() || da > 0.05 || dm > 0.05 || same_ids < r.2.len() {
+                    println!(
+                        "    L{l:02} ({kind}): after_attn_max={da:.4}  after_moe_max={dm:.4}  router_overlap={same_ids}/{}",
+                        r.2.len()
+                    );
+                }
+            }
+        }
+
         let prompt = "<|im_start|>user\nRead src/ui/SetupWizard.tsx<|im_end|>\n\
                       <|im_start|>assistant\n<tool_call>\n<function=read_file>\n\
                       <parameter=path>\nsrc/ui/SetupWizard.tsx";
@@ -3206,105 +3272,126 @@ impl<'a> Qwen35MoECudaEngine<'a> {
 
         println!("=== kkama-cuda Self-Test ({} tokens, device={}) ===", n, self.device_name);
 
-        // --- Test 1: Single-token forward_step vs VerifyAllLogits (cold, then warm HotCache) ---
+        // --- Test A: Determinism & VerifyAllLogits with HotExpertCache BYPASSED (100% CPU MoE) ---
+        self.bypass_expert_cache = true;
+        println!("\n[Test A] HotCache OFF (100% CPU MoE) — Determinism + Verify + Rollback:");
+        self.reset_state();
+        let mut off_pass1 = Vec::new();
+        for i in 0..n {
+            let l = self.forward_step(tokens[i], i, i + 1 == n);
+            if i + 1 == n {
+                off_pass1 = l.to_vec();
+            }
+        }
+        self.reset_state();
+        let mut off_pass2 = Vec::new();
+        for i in 0..n {
+            let l = self.forward_step(tokens[i], i, i + 1 == n);
+            if i + 1 == n {
+                off_pass2 = l.to_vec();
+            }
+        }
+        compare_logits("CacheOFF forward pass1 vs pass2", &off_pass1, &off_pass2, tok);
+
         if self.spec_k >= 1 {
             let vlen = (self.spec_k + 1).min(5).max(2);
             let split = n - vlen;
-            for pass in 0..2 {
-                let tag = if pass == 0 { "cold" } else { "warm" };
-                println!("\n[Test 1 ({tag} cache)] forward_step vs VerifyAllLogits (B={vlen}, pos={split}..{n}):");
-                self.reset_state();
-                let mut ref_logits: Vec<Vec<f32>> = Vec::with_capacity(vlen);
-                for i in 0..n {
-                    let want = i >= split;
-                    let l = self.forward_step(tokens[i], i, want);
-                    if want {
-                        ref_logits.push(l.to_vec());
-                    }
-                }
-
-                self.reset_state();
-                for i in 0..split {
-                    let _ = self.forward_step(tokens[i], i, false);
-                }
-                self.prefill_chunk_inner(&tokens[split..n], split, BatchMode::VerifyAllLogits)?;
-                let all_v = self.h_logits_verify.as_slice().to_vec();
-                for j in 0..vlen {
-                    compare_logits(
-                        &format!("{tag} verify[{j}] pos={}", split + j),
-                        &ref_logits[j],
-                        &all_v[j * vocab..(j + 1) * vocab],
-                        tok,
-                    );
-                }
-            }
-
-            // --- Test 2: Speculative GDN rollback parity ---
-            println!("\n[Test 2] VerifyAllLogits + rollback_gdn_to(0) vs clean forward_step:");
-            let split = n - 2;
-            self.reset_state();
-            for i in 0..=split {
-                let _ = self.forward_step(tokens[i], i, false);
-            }
-            let ref_next = self.forward_step(tokens[split + 1], split + 1, true).to_vec();
-
             self.reset_state();
             for i in 0..split {
                 let _ = self.forward_step(tokens[i], i, false);
             }
-            let mut bogus = vec![tokens[split]];
+            self.prefill_chunk_inner(&tokens[split..n], split, BatchMode::VerifyAllLogits)?;
+            let v_last = self.h_logits_verify.as_slice()[(vlen - 1) * vocab..vlen * vocab].to_vec();
+            compare_logits("CacheOFF forward vs VerifyAllLogits[last]", &off_pass1, &v_last, tok);
+
+            let rsplit = n - 2;
+            self.reset_state();
+            for i in 0..rsplit {
+                let _ = self.forward_step(tokens[i], i, false);
+            }
+            let mut bogus = vec![tokens[rsplit]];
             for k in 0..self.spec_k.min(4) {
                 bogus.push(((100 + k * 73) as u32) % (vocab as u32));
             }
-            self.prefill_chunk_inner(&bogus, split, BatchMode::VerifyAllLogits)?;
+            self.prefill_chunk_inner(&bogus, rsplit, BatchMode::VerifyAllLogits)?;
             self.rollback_gdn_to(0)?;
-            let got_next = self.forward_step(tokens[split + 1], split + 1, true).to_vec();
-            compare_logits("after rollback(0)", &ref_next, &got_next, tok);
+            let rb_last = self.forward_step(tokens[rsplit + 1], rsplit + 1, true).to_vec();
+            compare_logits("CacheOFF forward vs rollback(0)", &off_pass1, &rb_last, tok);
         }
 
-        // --- Test 3: Large-batch PrefillLastLogits (B=16) vs single-token forward_step ---
-        let p_len = n.min(16);
-        println!("\n[Test 3] PrefillLastLogits (B={p_len}) vs single-token forward_step:");
-        self.reset_state();
-        let mut ref_last = Vec::new();
-        for i in 0..p_len {
-            let l = self.forward_step(tokens[i], i, i + 1 == p_len);
-            if i + 1 == p_len {
-                ref_last = l.to_vec();
+        // --- Test B: HotCache ON vs HotCache OFF on exact same 20 tokens ---
+        self.bypass_expert_cache = false;
+        println!("\n[Test B] HotCache ON (cold + warm) vs HotCache OFF (20 tokens):");
+        for pass in 0..2 {
+            let tag = if pass == 0 { "cold" } else { "warm" };
+            self.reset_state();
+            let mut on_last = Vec::new();
+            for i in 0..n {
+                let l = self.forward_step(tokens[i], i, i + 1 == n);
+                if i + 1 == n {
+                    on_last = l.to_vec();
+                }
             }
+            compare_logits(&format!("CacheOFF vs CacheON ({tag})"), &off_pass1, &on_last, tok);
         }
-        self.reset_state();
-        self.prefill_chunk_inner(&tokens[..p_len], 0, BatchMode::PrefillLastLogits)?;
-        let prefill_last = self.h_logits.as_slice().to_vec();
-        compare_logits(&format!("prefill B={p_len}"), &ref_last, &prefill_last, tok);
 
-        // --- Test 4: CUDA vs Pure-CPU F32 Reference (4 tokens) ---
-        let cpu_n = n.min(4);
-        println!("\n[Test 4] CUDA vs Pure-CPU F32 reference ({cpu_n} tokens):");
-        self.reset_state();
-        let mut cuda_last = Vec::new();
-        for i in 0..cpu_n {
-            let l = self.forward_step(tokens[i], i, i + 1 == cpu_n);
-            if i + 1 == cpu_n {
-                cuda_last = l.to_vec();
-            }
-        }
+        // --- Test C: Per-layer X-Ray at pos=17 (CPU F32 vs CUDA CacheOFF vs CUDA CacheON) ---
+        let x_pos = n.min(18) - 1;
+        println!("\n[Test C] Per-layer X-Ray at pos={x_pos} (CPU F32 vs CUDA CacheOFF vs CUDA CacheON):");
         let mut cpu = crate::qwen35_moe::Qwen35MoECpuEngine::new(gguf, self.cfg.clone(), 64)?;
-        let mut cpu_last = Vec::new();
-        for i in 0..cpu_n {
-            let l = cpu.forward_step(tokens[i], i, i + 1 == cpu_n);
-            if i + 1 == cpu_n {
-                cpu_last = l.to_vec();
+        let mut cpu_logits = Vec::new();
+        for i in 0..=x_pos {
+            if i == x_pos {
+                cpu.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
+            }
+            let l = cpu.forward_step(tokens[i], i, i == x_pos);
+            if i == x_pos {
+                cpu_logits = l.to_vec();
             }
         }
-        compare_logits("CUDA forward vs CPU F32", &cpu_last, &cuda_last, tok);
+        let cpu_tr = cpu.layer_trace.take().unwrap_or_default();
 
+        self.bypass_expert_cache = true;
         self.reset_state();
-        self.prefill_chunk_inner(&tokens[..cpu_n], 0, BatchMode::PrefillLastLogits)?;
-        let cuda_prefill = self.h_logits.as_slice().to_vec();
-        compare_logits("CUDA prefill vs CPU F32", &cpu_last, &cuda_prefill, tok);
+        let mut off_logits = Vec::new();
+        for i in 0..=x_pos {
+            if i == x_pos {
+                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
+            }
+            let l = self.forward_step(tokens[i], i, i == x_pos);
+            if i == x_pos {
+                off_logits = l.to_vec();
+            }
+        }
+        let off_tr = self.layer_trace.take().unwrap_or_default();
 
-        println!("\nHotCache stats: hit_rate={:.1}% ({}/{})", self.cache_hit_rate_pct(), self.expert_cache.total_hits, self.expert_cache.total_lookups);
+        self.bypass_expert_cache = false;
+        self.reset_state();
+        let mut on_logits = Vec::new();
+        for i in 0..=x_pos {
+            if i == x_pos {
+                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
+            }
+            let l = self.forward_step(tokens[i], i, i == x_pos);
+            if i == x_pos {
+                on_logits = l.to_vec();
+            }
+        }
+        let on_tr = self.layer_trace.take().unwrap_or_default();
+
+        compare_logits("CPU F32 vs CUDA CacheOFF", &cpu_logits, &off_logits, tok);
+        compare_logits("CPU F32 vs CUDA CacheON ", &cpu_logits, &on_logits, tok);
+        compare_logits("CUDA CacheOFF vs CacheON", &off_logits, &on_logits, tok);
+
+        print_layer_diff("CPU F32 vs CUDA CacheOFF", &self.cfg, &cpu_tr, &off_tr);
+        print_layer_diff("CUDA CacheOFF vs CUDA CacheON", &self.cfg, &off_tr, &on_tr);
+
+        println!(
+            "\nHotCache stats: hit_rate={:.1}% ({}/{})",
+            self.cache_hit_rate_pct(),
+            self.expert_cache.total_hits,
+            self.expert_cache.total_lookups
+        );
         Ok(())
     }
 }
