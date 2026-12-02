@@ -34,6 +34,7 @@ struct Args {
     chat: bool,
     serve: bool,
     inspect: bool,
+    self_test: bool,
     force_cpu: bool,
     host: String,
     port: u16,
@@ -61,6 +62,7 @@ fn parse_args() -> Args {
         chat: false,
         serve: false,
         inspect: false,
+        self_test: false,
         force_cpu: false,
         host: "127.0.0.1".to_string(),
         port: 8080,
@@ -123,6 +125,7 @@ fn parse_args() -> Args {
             "--chat" => args.chat = true,
             "--serve" => args.serve = true,
             "--inspect" => args.inspect = true,
+            "--self-test" => args.self_test = true,
             "--cpu" => args.force_cpu = true,
             "--host" => {
                 i += 1;
@@ -160,6 +163,7 @@ fn parse_args() -> Args {
                      Options:\n\
                        -m, --model <PATH>           Path to qwen35moe GGUF file\n\
                            --inspect                Print GGUF metadata, tensor quants & 8GB VRAM plan\n\
+                           --self-test              Run CUDA vs Verify/Rollback/Prefill/CPU-F32 parity checks\n\
                            --serve                  Start OpenAI-compatible HTTP/SSE server\n\
                            --host <IP>              Server bind address (default: 127.0.0.1)\n\
                            --port <PORT>            Server port (default: 8080)\n\
@@ -252,6 +256,9 @@ fn run() -> Result<(), String> {
             args.vram_reserve_mb,
             args.spec_k,
         )?;
+        if args.self_test {
+            return engine.run_self_test(&gguf, &tok);
+        }
         return dispatch_engine(
             &mut engine,
             &tok,
@@ -262,6 +269,10 @@ fn run() -> Result<(), String> {
             t_init,
             Some(&|e: &Qwen35MoECudaEngine| format!(" | {}", e.profile_summary())),
         );
+    }
+
+    if args.self_test {
+        return Err("--self-test requires the CUDA backend (build with --features cuda and omit --cpu)".to_string());
     }
 
     let t_init = Instant::now();

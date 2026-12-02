@@ -3134,6 +3134,179 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             let _ = buf.copy_from_host(&ckpt.ssm_bytes[off..off + self.ssm_state_bytes]);
         }
     }
+
+    /// Run deterministic parity diagnostics comparing:
+    /// 1. Single-token CUDA (`forward_step`) vs batched `VerifyAllLogits` (cold & warm HotExpertCache)
+    /// 2. Speculative GDN rollback (`VerifyAllLogits` + `rollback_gdn_to`) vs clean `forward_step`
+    /// 3. Batched prefill (`PrefillLastLogits`, B=16) vs single-token `forward_step`
+    /// 4. CUDA vs pure-CPU F32 reference (`Qwen35MoECpuEngine`)
+    pub fn run_self_test(
+        &mut self,
+        gguf: &'a GgufFile,
+        tok: &kkama_core::tokenizer::Tokenizer,
+    ) -> Result<(), String> {
+        fn compare_logits(
+            label: &str,
+            a: &[f32],
+            b: &[f32],
+            tok: &kkama_core::tokenizer::Tokenizer,
+        ) {
+            let mut max_diff = 0.0f32;
+            let mut sum_diff = 0.0f64;
+            let mut nf_a = 0usize;
+            let mut nf_b = 0usize;
+            let mut top_a = (0usize, f32::NEG_INFINITY);
+            let mut top_b = (0usize, f32::NEG_INFINITY);
+            for (i, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+                if !va.is_finite() {
+                    nf_a += 1;
+                } else if va > top_a.1 {
+                    top_a = (i, va);
+                }
+                if !vb.is_finite() {
+                    nf_b += 1;
+                } else if vb > top_b.1 {
+                    top_b = (i, vb);
+                }
+                if va.is_finite() && vb.is_finite() {
+                    let d = (va - vb).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                    }
+                    sum_diff += d as f64;
+                }
+            }
+            let mean_diff = (sum_diff / a.len().max(1) as f64) as f32;
+            let sa = tok.decode(&[top_a.0 as u32]);
+            let sb = tok.decode(&[top_b.0 as u32]);
+            let status = if nf_a > 0 || nf_b > 0 {
+                format!("FAIL (non-finite a={nf_a} b={nf_b})")
+            } else if top_a.0 != top_b.0 {
+                "MISMATCH (top1 differs!)".to_string()
+            } else if max_diff > 1.0 {
+                "WARN (high max_diff)".to_string()
+            } else {
+                "OK".to_string()
+            };
+            println!(
+                "  [{label}] max_diff={max_diff:.4} mean_diff={mean_diff:.5} | top1 A={}({:.2} {:?}) vs B={}({:.2} {:?}) | {status}",
+                top_a.0, top_a.1, sa, top_b.0, top_b.1, sb
+            );
+        }
+
+        let prompt = "<|im_start|>user\nRead src/ui/SetupWizard.tsx<|im_end|>\n\
+                      <|im_start|>assistant\n<tool_call>\n<function=read_file>\n\
+                      <parameter=path>\nsrc/ui/SetupWizard.tsx";
+        let tokens = tok.encode(prompt);
+        let vocab = self.cfg.vocab_size;
+        let n = tokens.len().min(20);
+        if n < 8 {
+            return Err(format!("self-test prompt encoded to only {n} tokens"));
+        }
+
+        println!("=== kkama-cuda Self-Test ({} tokens, device={}) ===", n, self.device_name);
+
+        // --- Test 1: Single-token forward_step vs VerifyAllLogits (cold, then warm HotCache) ---
+        if self.spec_k >= 1 {
+            let vlen = (self.spec_k + 1).min(5).max(2);
+            let split = n - vlen;
+            for pass in 0..2 {
+                let tag = if pass == 0 { "cold" } else { "warm" };
+                println!("\n[Test 1 ({tag} cache)] forward_step vs VerifyAllLogits (B={vlen}, pos={split}..{n}):");
+                self.reset_state();
+                let mut ref_logits: Vec<Vec<f32>> = Vec::with_capacity(vlen);
+                for i in 0..n {
+                    let want = i >= split;
+                    let l = self.forward_step(tokens[i], i, want);
+                    if want {
+                        ref_logits.push(l.to_vec());
+                    }
+                }
+
+                self.reset_state();
+                for i in 0..split {
+                    let _ = self.forward_step(tokens[i], i, false);
+                }
+                self.prefill_chunk_inner(&tokens[split..n], split, BatchMode::VerifyAllLogits)?;
+                let all_v = self.h_logits_verify.as_slice().to_vec();
+                for j in 0..vlen {
+                    compare_logits(
+                        &format!("{tag} verify[{j}] pos={}", split + j),
+                        &ref_logits[j],
+                        &all_v[j * vocab..(j + 1) * vocab],
+                        tok,
+                    );
+                }
+            }
+
+            // --- Test 2: Speculative GDN rollback parity ---
+            println!("\n[Test 2] VerifyAllLogits + rollback_gdn_to(0) vs clean forward_step:");
+            let split = n - 2;
+            self.reset_state();
+            for i in 0..=split {
+                let _ = self.forward_step(tokens[i], i, false);
+            }
+            let ref_next = self.forward_step(tokens[split + 1], split + 1, true).to_vec();
+
+            self.reset_state();
+            for i in 0..split {
+                let _ = self.forward_step(tokens[i], i, false);
+            }
+            let mut bogus = vec![tokens[split]];
+            for k in 0..self.spec_k.min(4) {
+                bogus.push(((100 + k * 73) as u32) % (vocab as u32));
+            }
+            self.prefill_chunk_inner(&bogus, split, BatchMode::VerifyAllLogits)?;
+            self.rollback_gdn_to(0)?;
+            let got_next = self.forward_step(tokens[split + 1], split + 1, true).to_vec();
+            compare_logits("after rollback(0)", &ref_next, &got_next, tok);
+        }
+
+        // --- Test 3: Large-batch PrefillLastLogits (B=16) vs single-token forward_step ---
+        let p_len = n.min(16);
+        println!("\n[Test 3] PrefillLastLogits (B={p_len}) vs single-token forward_step:");
+        self.reset_state();
+        let mut ref_last = Vec::new();
+        for i in 0..p_len {
+            let l = self.forward_step(tokens[i], i, i + 1 == p_len);
+            if i + 1 == p_len {
+                ref_last = l.to_vec();
+            }
+        }
+        self.reset_state();
+        self.prefill_chunk_inner(&tokens[..p_len], 0, BatchMode::PrefillLastLogits)?;
+        let prefill_last = self.h_logits.as_slice().to_vec();
+        compare_logits(&format!("prefill B={p_len}"), &ref_last, &prefill_last, tok);
+
+        // --- Test 4: CUDA vs Pure-CPU F32 Reference (4 tokens) ---
+        let cpu_n = n.min(4);
+        println!("\n[Test 4] CUDA vs Pure-CPU F32 reference ({cpu_n} tokens):");
+        self.reset_state();
+        let mut cuda_last = Vec::new();
+        for i in 0..cpu_n {
+            let l = self.forward_step(tokens[i], i, i + 1 == cpu_n);
+            if i + 1 == cpu_n {
+                cuda_last = l.to_vec();
+            }
+        }
+        let mut cpu = crate::qwen35_moe::Qwen35MoECpuEngine::new(gguf, self.cfg.clone(), 64)?;
+        let mut cpu_last = Vec::new();
+        for i in 0..cpu_n {
+            let l = cpu.forward_step(tokens[i], i, i + 1 == cpu_n);
+            if i + 1 == cpu_n {
+                cpu_last = l.to_vec();
+            }
+        }
+        compare_logits("CUDA forward vs CPU F32", &cpu_last, &cuda_last, tok);
+
+        self.reset_state();
+        self.prefill_chunk_inner(&tokens[..cpu_n], 0, BatchMode::PrefillLastLogits)?;
+        let cuda_prefill = self.h_logits.as_slice().to_vec();
+        compare_logits("CUDA prefill vs CPU F32", &cpu_last, &cuda_prefill, tok);
+
+        println!("\nHotCache stats: hit_rate={:.1}% ({}/{})", self.cache_hit_rate_pct(), self.expert_cache.total_hits, self.expert_cache.total_lookups);
+        Ok(())
+    }
 }
 
 impl<'a> InferenceEngine for Qwen35MoECudaEngine<'a> {

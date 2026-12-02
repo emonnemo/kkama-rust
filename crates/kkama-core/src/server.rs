@@ -904,36 +904,52 @@ fn handle_chat_completions<E: InferenceEngine>(
                     if has_tools {
                         if in_tool_call_stream {
                             tool_stream_buf.push_str(&safe);
-                        } else if safe.contains("<tool_call>") || safe.contains('<') {
-                            // Hold potential `<tool_call>` prefix safely.
+                        } else if !tool_stream_buf.is_empty()
+                            || safe.contains("<tool_call>")
+                            || safe.contains('<')
+                        {
+                            // Hold potential `<tool_call>` prefix safely across token boundaries.
                             tool_stream_buf.push_str(&safe);
-                            if tool_stream_buf.contains("<tool_call>") {
+                            if let Some(idx) = tool_stream_buf.find("<tool_call>") {
                                 in_tool_call_stream = true;
-                                if let Some(idx) = tool_stream_buf.find("<tool_call>") {
-                                    let prefix = tool_stream_buf[..idx].to_string();
-                                    tool_stream_buf.drain(..idx);
-                                    if !prefix.is_empty() {
-                                        let _ = emit_sse_content(
-                                            stream,
-                                            &completion_id,
-                                            created,
-                                            &model_name,
-                                            prefix,
-                                        );
-                                    }
+                                let prefix = tool_stream_buf[..idx].to_string();
+                                tool_stream_buf.drain(..idx);
+                                if !prefix.is_empty()
+                                    && emit_sse_content(
+                                        stream,
+                                        &completion_id,
+                                        created,
+                                        &model_name,
+                                        prefix,
+                                    )
+                                    .is_err()
+                                {
+                                    break;
                                 }
-                            } else if !"<tool_call>".starts_with(tool_stream_buf.as_str())
-                                && !tool_stream_buf.ends_with('<')
-                            {
-                                let flush = std::mem::take(&mut tool_stream_buf);
-                                if emit_sse_content(
-                                    stream,
-                                    &completion_id,
-                                    created,
-                                    &model_name,
-                                    flush,
-                                )
-                                .is_err()
+                            } else {
+                                // Keep only a trailing prefix of `<tool_call>` (starting at last `<`),
+                                // flushing everything else immediately in exact token order.
+                                let keep_from = tool_stream_buf
+                                    .rfind('<')
+                                    .filter(|&lt| "<tool_call>".starts_with(&tool_stream_buf[lt..]));
+                                let flush = match keep_from {
+                                    Some(0) => String::new(),
+                                    Some(lt) => {
+                                        let prefix = tool_stream_buf[..lt].to_string();
+                                        tool_stream_buf.drain(..lt);
+                                        prefix
+                                    }
+                                    None => std::mem::take(&mut tool_stream_buf),
+                                };
+                                if !flush.is_empty()
+                                    && emit_sse_content(
+                                        stream,
+                                        &completion_id,
+                                        created,
+                                        &model_name,
+                                        flush,
+                                    )
+                                    .is_err()
                                 {
                                     break;
                                 }
