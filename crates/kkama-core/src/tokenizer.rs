@@ -23,6 +23,7 @@ pub struct Tokenizer {
     pre_regex: Regex,
     pub eos_token_id: u32,
     pub pad_token_id: u32,
+    pub xml_tool_calls: bool,
 }
 
 fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
@@ -117,12 +118,19 @@ impl Tokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
-        let pre_pattern = match gguf.meta_str("tokenizer.ggml.pre").unwrap_or("qwen2") {
+        let pre_name = gguf.meta_str("tokenizer.ggml.pre").unwrap_or("qwen2");
+        let pre_pattern = match pre_name {
             "qwen35" => QWEN35_PRETOKENIZE_REGEX,
             _ => QWEN2_PRETOKENIZE_REGEX,
         };
         let pre_regex = Regex::new(pre_pattern)
             .map_err(|e| format!("failed to compile pretokenize regex: {e}"))?;
+
+        let xml_tool_calls = gguf
+            .meta_str("tokenizer.chat_template")
+            .map(|tpl| tpl.contains("<function="))
+            .unwrap_or(false)
+            || pre_name == "qwen35";
 
         let eos_token_id = gguf.meta_u32("tokenizer.ggml.eos_token_id").unwrap_or(151645);
         let pad_token_id = gguf
@@ -140,6 +148,7 @@ impl Tokenizer {
             pre_regex,
             eos_token_id,
             pad_token_id,
+            xml_tool_calls,
         })
     }
 
@@ -292,12 +301,38 @@ impl Tokenizer {
         Self::format_chat_messages(&msgs, &[], enable_thinking)
     }
 
+    /// Format a multi-turn OpenAI-style message list using this model's native tool-call format
+    /// (Qwen3.5/3.6 XML `<function=...><parameter=...>` when `self.xml_tool_calls` is true,
+    /// otherwise Qwen3 JSON `{"name": ..., "arguments": ...}`).
+    pub fn format_chat_messages_for_model(
+        &self,
+        messages: &[ChatTurn<'_>],
+        tools_json: &[String],
+        enable_thinking: bool,
+    ) -> String {
+        Self::format_chat_messages_with_style(
+            messages,
+            tools_json,
+            enable_thinking,
+            self.xml_tool_calls,
+        )
+    }
+
     /// Format a multi-turn OpenAI-style message list (including optional tool schemas,
-    /// assistant tool_calls, and tool responses) matching Bonsai-8B's exact GGUF `chat_template`.
+    /// assistant tool_calls, and tool responses) using Qwen3 JSON tool calls.
     pub fn format_chat_messages(
         messages: &[ChatTurn<'_>],
         tools_json: &[String],
         enable_thinking: bool,
+    ) -> String {
+        Self::format_chat_messages_with_style(messages, tools_json, enable_thinking, false)
+    }
+
+    pub fn format_chat_messages_with_style(
+        messages: &[ChatTurn<'_>],
+        tools_json: &[String],
+        enable_thinking: bool,
+        xml_tool_calls: bool,
     ) -> String {
         let mut s = String::new();
         let mut start_idx = 0usize;
@@ -311,20 +346,49 @@ impl Tokenizer {
                     start_idx = 1;
                 }
             }
-            s.push_str(
-                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
-                 You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
-            );
-            for t in tools_json {
-                s.push('\n');
-                s.push_str(t);
+            if xml_tool_calls {
+                s.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+                for t in tools_json {
+                    s.push('\n');
+                    s.push_str(t);
+                }
+                s.push_str(
+                    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+                     <tool_call>\n\
+                     <function=example_function_name>\n\
+                     <parameter=example_parameter_1>\n\
+                     value_1\n\
+                     </parameter>\n\
+                     <parameter=example_parameter_2>\n\
+                     This is the value for the second parameter\n\
+                     that can span\n\
+                     multiple lines\n\
+                     </parameter>\n\
+                     </function>\n\
+                     </tool_call>\n\n\
+                     <IMPORTANT>\n\
+                     Reminder:\n\
+                     - Function calls MUST follow the specified format: an inner <function=example_function_name> wrapped in <tool_call> and </tool_call>.\n\
+                     - REQUIRED: Output the entire function call inside <tool_call> and </tool_call>. NEVER wrap function calls in markdown code blocks.\n\
+                     - All required parameters must be specified.\n\
+                     </IMPORTANT><|im_end|>\n",
+                );
+            } else {
+                s.push_str(
+                    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+                     You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+                );
+                for t in tools_json {
+                    s.push('\n');
+                    s.push_str(t);
+                }
+                s.push_str(
+                    "\n</tools>\n\nFor each function call, return a json object with function name and arguments \
+                     within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+                     {\"name\": <function-name>, \"arguments\": <args-json-object>}\n\
+                     </tool_call><|im_end|>\n",
+                );
             }
-            s.push_str(
-                "\n</tools>\n\nFor each function call, return a json object with function name and arguments \
-                 within <tool_call></tool_call> XML tags:\n<tool_call>\n\
-                 {\"name\": <function-name>, \"arguments\": <args-json-object>}\n\
-                 </tool_call><|im_end|>\n",
-            );
         } else if let Some(first) = messages.first() {
             if first.role == "system" {
                 s.push_str("<|im_start|>system\n");
@@ -351,11 +415,32 @@ impl Tokenizer {
                         if (tc_idx == 0 && !msg.content.is_empty()) || tc_idx > 0 {
                             s.push('\n');
                         }
-                        s.push_str("<tool_call>\n{\"name\": \"");
-                        s.push_str(tc.name);
-                        s.push_str("\", \"arguments\": ");
-                        s.push_str(tc.arguments);
-                        s.push_str("}\n</tool_call>");
+                        if xml_tool_calls {
+                            s.push_str("<tool_call>\n<function=");
+                            s.push_str(tc.name);
+                            s.push_str(">\n");
+                            if let Ok(serde_json::Value::Object(map)) =
+                                serde_json::from_str::<serde_json::Value>(tc.arguments)
+                            {
+                                for (k, v) in map {
+                                    s.push_str("<parameter=");
+                                    s.push_str(&k);
+                                    s.push_str(">\n");
+                                    match v {
+                                        serde_json::Value::String(text) => s.push_str(&text),
+                                        other => s.push_str(&other.to_string()),
+                                    }
+                                    s.push_str("\n</parameter>\n");
+                                }
+                            }
+                            s.push_str("</function>\n</tool_call>");
+                        } else {
+                            s.push_str("<tool_call>\n{\"name\": \"");
+                            s.push_str(tc.name);
+                            s.push_str("\", \"arguments\": ");
+                            s.push_str(tc.arguments);
+                            s.push_str("}\n</tool_call>");
+                        }
                     }
                     s.push_str("<|im_end|>\n");
                 }
@@ -401,4 +486,46 @@ pub struct ChatTurn<'a> {
     pub role: &'a str,
     pub content: &'a str,
     pub tool_calls: &'a [ToolCallRef<'a>],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_tool_template_formats_system_and_history() {
+        let tc = [ToolCallRef {
+            name: "edit_file",
+            arguments: r#"{"path":"a.ts","target":"  const x = 1;\n  const y = 2;","replacement":"  const x = 2;"}"#,
+        }];
+        let msgs = [
+            ChatTurn {
+                role: "system",
+                content: "You are a coder.",
+                tool_calls: &[],
+            },
+            ChatTurn {
+                role: "user",
+                content: "update a.ts",
+                tool_calls: &[],
+            },
+            ChatTurn {
+                role: "assistant",
+                content: "",
+                tool_calls: &tc,
+            },
+            ChatTurn {
+                role: "tool",
+                content: "ok",
+                tool_calls: &[],
+            },
+        ];
+        let tools = vec![r#"{"type":"function","function":{"name":"edit_file"}}"#.to_string()];
+        let out = Tokenizer::format_chat_messages_with_style(&msgs, &tools, false, true);
+        assert!(out.contains("<function=example_function_name>"));
+        assert!(out.contains("<function=edit_file>\n"));
+        assert!(out.contains("<parameter=path>\na.ts\n</parameter>\n"));
+        assert!(out.contains("<parameter=target>\n  const x = 1;\n  const y = 2;\n</parameter>\n"));
+        assert!(!out.contains("{\"name\": \"edit_file\""));
+    }
 }

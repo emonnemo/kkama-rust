@@ -426,8 +426,8 @@ fn send_sse_chunk(stream: &mut TcpStream, chunk: &StreamChunk) -> Result<(), Str
 
 /// Parse `<tool_call>...</tool_call>` blocks from model output.
 /// Supports BOTH Qwen3 JSON (`{"name": "...", "arguments": {...}}`) and
-/// Qwen3.5 / Bonsai-27B XML (`<function=name><parameter=k>v</parameter></function>`).
-fn extract_tool_calls(text: &str, req_id: u64) -> (String, Vec<ToolCallOut>) {
+/// Qwen3.5/3.6 XML (`<function=name><parameter=k>v</parameter></function>`).
+fn extract_tool_calls(text: &str, req_id: u64, tool_schemas: &[Value]) -> (String, Vec<ToolCallOut>) {
     let mut visible = String::new();
     let mut calls = Vec::new();
     let mut rest = text;
@@ -436,14 +436,19 @@ fn extract_tool_calls(text: &str, req_id: u64) -> (String, Vec<ToolCallOut>) {
     while let Some(start) = rest.find("<tool_call>") {
         visible.push_str(&rest[..start]);
         let after_open = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after_open.find("</tool_call>") else {
+        let (inner, consumed_after_open) = if let Some(end) = after_open.find("</tool_call>") {
+            (&after_open[..end], end + "</tool_call>".len())
+        } else if let Some(fn_end) = after_open.find("</function>") {
+            // Recover XML tool call even if model dropped the final `</tool_call>` tag.
+            let slice_end = fn_end + "</function>".len();
+            (&after_open[..slice_end], slice_end)
+        } else {
             // Unclosed tag: keep remaining text visible.
             visible.push_str(&rest[start..]);
             rest = "";
             break;
         };
-        let inner = after_open[..end].trim();
-        if let Some((name, arguments)) = parse_single_tool_call(inner) {
+        if let Some((name, arguments)) = parse_single_tool_call(inner.trim(), tool_schemas) {
             call_idx += 1;
             calls.push(ToolCallOut {
                 id: format!("call_{req_id}_{call_idx}"),
@@ -452,15 +457,42 @@ fn extract_tool_calls(text: &str, req_id: u64) -> (String, Vec<ToolCallOut>) {
             });
         } else {
             // Fallback: couldn't parse, preserve raw block.
-            visible.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
+            visible.push_str(&rest[start..start + "<tool_call>".len() + consumed_after_open]);
         }
-        rest = &after_open[end + "</tool_call>".len()..];
+        rest = &after_open[consumed_after_open..];
     }
     visible.push_str(rest);
     (visible.trim().to_string(), calls)
 }
 
-fn parse_single_tool_call(inner: &str) -> Option<(String, String)> {
+fn schema_param_type<'a>(tool_schemas: &'a [Value], func_name: &str, param_key: &str) -> Option<&'a str> {
+    for schema in tool_schemas {
+        let f = schema.get("function").unwrap_or(schema);
+        if f.get("name").and_then(|v| v.as_str()) == Some(func_name) {
+            return f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|props| props.get(param_key))
+                .and_then(|prop| prop.get("type"))
+                .and_then(|t| t.as_str());
+        }
+    }
+    None
+}
+
+/// Strip at most one leading newline and one trailing newline added by `<parameter=k>\n...\n</parameter>`
+/// while preserving all leading indentation spaces and intentional blank lines.
+fn strip_xml_param_wrapper_newlines(raw: &str) -> &str {
+    let s = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+fn parse_single_tool_call(inner: &str, tool_schemas: &[Value]) -> Option<(String, String)> {
     // 1. Qwen3 JSON format: {"name": "...", "arguments": {...}}
     if let Ok(v) = serde_json::from_str::<Value>(inner) {
         if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
@@ -473,11 +505,14 @@ fn parse_single_tool_call(inner: &str) -> Option<(String, String)> {
         }
     }
 
-    // 2. Qwen3.5 XML format: <function=name><parameter=k>v</parameter></function>
+    // 2. Qwen3.5/3.6 XML format: <function=name><parameter=k>v</parameter></function>
     if let Some(f_start) = inner.find("<function=") {
         let after_f = &inner[f_start + "<function=".len()..];
         let f_end = after_f.find('>')?;
         let name = after_f[..f_end].trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
         let body = &after_f[f_end + 1..];
         let body = body.split("</function>").next().unwrap_or(body);
 
@@ -493,9 +528,30 @@ fn parse_single_tool_call(inner: &str) -> Option<(String, String)> {
             let Some(p_end) = after_val.find("</parameter>") else {
                 break;
             };
-            let val_raw = after_val[..p_end].trim();
-            let val = serde_json::from_str::<Value>(val_raw)
-                .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+            let val_raw = strip_xml_param_wrapper_newlines(&after_val[..p_end]);
+            let param_ty = schema_param_type(tool_schemas, &name, &key);
+            let val = if param_ty == Some("string") {
+                Value::String(val_raw.to_string())
+            } else if param_ty.is_some() {
+                serde_json::from_str::<Value>(val_raw.trim())
+                    .unwrap_or_else(|_| Value::String(val_raw.to_string()))
+            } else {
+                // Unknown schema: parse JSON only for booleans/numbers/arrays/objects (never unwrap quoted strings or lose indentation)
+                let t = val_raw.trim();
+                let looks_non_string_json = t == "true"
+                    || t == "false"
+                    || t == "null"
+                    || t.starts_with('{')
+                    || t.starts_with('[')
+                    || t.parse::<i64>().is_ok()
+                    || t.parse::<f64>().is_ok();
+                if looks_non_string_json && !val_raw.contains('\n') {
+                    serde_json::from_str::<Value>(t)
+                        .unwrap_or_else(|_| Value::String(val_raw.to_string()))
+                } else {
+                    Value::String(val_raw.to_string())
+                }
+            };
             map.insert(key, val);
             cursor = &after_val[p_end + "</parameter>".len()..];
         }
@@ -645,16 +701,15 @@ fn handle_chat_completions<E: InferenceEngine>(
         })
         .collect();
 
-    let tools_json: Vec<String> = req
-        .tools
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| serde_json::to_string(&v).ok())
+    let req_tools: Vec<Value> = req.tools.unwrap_or_default();
+    let tools_json: Vec<String> = req_tools
+        .iter()
+        .filter_map(|v| serde_json::to_string(v).ok())
         .collect();
     let has_tools = !tools_json.is_empty();
 
     let thinking = req.enable_thinking.unwrap_or(scfg.default_thinking);
-    let formatted = Tokenizer::format_chat_messages(&chat_turns, &tools_json, thinking);
+    let formatted = tok.format_chat_messages_for_model(&chat_turns, &tools_json, thinking);
     let prompt_tokens = tok.encode(&formatted);
     if prompt_tokens.is_empty() {
         let err_json = serde_json::json!({
@@ -962,7 +1017,7 @@ fn handle_chat_completions<E: InferenceEngine>(
     if req.stream {
         if has_tools {
             tool_stream_buf.push_str(&tail_combined);
-            let (leftover_text, parsed_calls) = extract_tool_calls(&tool_stream_buf, req_id);
+            let (leftover_text, parsed_calls) = extract_tool_calls(&tool_stream_buf, req_id, &req_tools);
             if !leftover_text.is_empty() {
                 let _ = emit_sse_content(
                     stream,
@@ -1055,7 +1110,7 @@ fn handle_chat_completions<E: InferenceEngine>(
     } else {
         full_output.push_str(&tail_combined);
         let (content_opt, tool_calls_opt) = if has_tools {
-            let (visible, calls) = extract_tool_calls(&full_output, req_id);
+            let (visible, calls) = extract_tool_calls(&full_output, req_id, &req_tools);
             if !calls.is_empty() {
                 finish_reason = "tool_calls";
                 let c = if visible.is_empty() {
@@ -1140,4 +1195,60 @@ fn emit_sse_content(
             timings: None,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn xml_tool_call_preserves_indentation_and_string_types() {
+        let schemas = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
+        ];
+
+        let raw = "Updating file.\n<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/types/puzzle.ts\n</parameter>\n<parameter=target>\n    id: string;\n    title: string;\n</parameter>\n<parameter=replacement>\n    \"quoted\": 42,\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.ts\n</parameter>\n<parameter=start_line>\n25\n</parameter>\n</function>";
+
+        let (visible, calls) = extract_tool_calls(raw, 7, &schemas);
+        assert_eq!(visible, "Updating file.");
+        assert_eq!(calls.len(), 2);
+
+        assert_eq!(calls[0].function.name, "edit_file");
+        let a0: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(a0["path"], "src/types/puzzle.ts");
+        assert_eq!(a0["target"], "    id: string;\n    title: string;");
+        assert_eq!(a0["replacement"], "    \"quoted\": 42,");
+
+        assert_eq!(calls[1].function.name, "read_file");
+        let a1: Value = serde_json::from_str(&calls[1].function.arguments).unwrap();
+        assert_eq!(a1["path"], "src/a.ts");
+        assert_eq!(a1["start_line"], 25);
+    }
 }
