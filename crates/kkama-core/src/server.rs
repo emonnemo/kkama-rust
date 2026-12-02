@@ -1,8 +1,4 @@
-use crate::config::ModelConfig;
-use crate::gguf::GgufFile;
-use crate::metal_backend::MetalEngine;
-use crate::qwen35::Qwen35Config;
-use crate::qwen35_metal::{Qwen35MetalEngine, RecurrentCheckpoint, SpecStepResult};
+use crate::engine::{InferenceEngine, RecurrentCheckpoint};
 use crate::sampler::{Sampler, StopFilter};
 use crate::tokenizer::{ChatTurn, ToolCallRef, Tokenizer};
 use serde::{Deserialize, Serialize};
@@ -11,113 +7,6 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-pub enum ServerEngine {
-    Qwen3(MetalEngine),
-    Qwen35(Qwen35MetalEngine),
-}
-
-impl ServerEngine {
-    fn model_id(&self) -> &'static str {
-        match self {
-            ServerEngine::Qwen3(_) => "Ternary-Bonsai-8B",
-            ServerEngine::Qwen35(_) => "Ternary-Bonsai-2.5-27B",
-        }
-    }
-
-    fn device_name(&self) -> &str {
-        match self {
-            ServerEngine::Qwen3(e) => &e.device_name,
-            ServerEngine::Qwen35(e) => &e.device_name,
-        }
-    }
-
-    fn state_ram_mb(&self) -> f64 {
-        match self {
-            ServerEngine::Qwen3(e) => e.kv_cache_mb,
-            ServerEngine::Qwen35(e) => e.state_ram_mb,
-        }
-    }
-
-    fn is_recurrent(&self) -> bool {
-        matches!(self, ServerEngine::Qwen35(_))
-    }
-
-    fn reset_state(&mut self) {
-        if let ServerEngine::Qwen35(e) = self {
-            e.reset_state();
-        }
-    }
-
-    fn prefill_prefix_no_logits(&mut self, tokens: &[u32], start_pos: usize) {
-        if let ServerEngine::Qwen35(e) = self {
-            e.prefill_prefix_no_logits(tokens, start_pos);
-        }
-    }
-
-    fn save_checkpoint_slot(&self, tokens: &[u32], slot: &mut Option<RecurrentCheckpoint>) {
-        if let ServerEngine::Qwen35(e) = self {
-            if let Some(existing) = slot.as_mut() {
-                e.save_checkpoint_into(tokens, existing);
-            } else {
-                *slot = Some(e.save_checkpoint(tokens));
-            }
-        }
-    }
-
-    fn restore_checkpoint(&mut self, ckpt: &RecurrentCheckpoint) {
-        if let ServerEngine::Qwen35(e) = self {
-            e.restore_checkpoint(ckpt);
-        }
-    }
-
-    fn prefill_from(&mut self, tokens: &[u32], start_pos: usize) -> &[f32] {
-        match self {
-            ServerEngine::Qwen3(e) => e.prefill_from(tokens, start_pos, true),
-            ServerEngine::Qwen35(e) => e.prefill_from(tokens, start_pos),
-        }
-    }
-
-    fn forward(&mut self, token: u32, pos: usize) -> &[f32] {
-        match self {
-            ServerEngine::Qwen3(e) => e.forward(token, pos),
-            ServerEngine::Qwen35(e) => e.forward(token, pos),
-        }
-    }
-
-    fn mtp_draft_k(&self) -> usize {
-        match self {
-            ServerEngine::Qwen3(_) => 0,
-            ServerEngine::Qwen35(e) => e.mtp_draft_k(),
-        }
-    }
-
-    fn mtp_enabled(&self) -> bool {
-        self.mtp_draft_k() > 0
-    }
-
-    fn speculative_step<F: Fn(u32) -> bool>(
-        &mut self,
-        anchor_tok: u32,
-        pos: usize,
-        sampler: &mut Sampler,
-        history: &[u32],
-        is_eos: F,
-    ) -> SpecStepResult {
-        match self {
-            ServerEngine::Qwen35(e) => e.speculative_step(anchor_tok, pos, sampler, history, is_eos),
-            ServerEngine::Qwen3(e) => {
-                let logits = e.forward(anchor_tok, pos);
-                let next_tok = sampler.sample_with_history(logits, history);
-                SpecStepResult {
-                    tokens: vec![next_tok],
-                    drafted: 0,
-                    accepted: 0,
-                }
-            }
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -326,26 +215,12 @@ pub struct ServerConfig {
     pub mtp_draft_k: usize,
 }
 
-pub fn run_server(
-    gguf: &GgufFile,
-    cfg: ModelConfig,
+pub fn serve<E: InferenceEngine>(
+    engine: E,
     tok: &Tokenizer,
     scfg: ServerConfig,
+    t_init: Instant,
 ) -> Result<(), String> {
-    let t_init = Instant::now();
-    let engine = ServerEngine::Qwen3(MetalEngine::new(gguf, cfg, scfg.max_ctx)?);
-    serve_loop(engine, tok, scfg, t_init)
-}
-
-pub fn run_server_qwen35(
-    gguf: &GgufFile,
-    cfg: Qwen35Config,
-    tok: &Tokenizer,
-    scfg: ServerConfig,
-) -> Result<(), String> {
-    let t_init = Instant::now();
-    let engine =
-        ServerEngine::Qwen35(Qwen35MetalEngine::new(gguf, cfg, scfg.max_ctx, scfg.mtp_draft_k)?);
     serve_loop(engine, tok, scfg, t_init)
 }
 
@@ -398,8 +273,8 @@ impl RecurrentPrefixCache {
     }
 }
 
-fn serve_loop(
-    mut engine: ServerEngine,
+fn serve_loop<E: InferenceEngine>(
+    mut engine: E,
     tok: &Tokenizer,
     scfg: ServerConfig,
     t_init: Instant,
@@ -630,9 +505,9 @@ fn parse_single_tool_call(inner: &str) -> Option<(String, String)> {
     None
 }
 
-fn handle_connection(
+fn handle_connection<E: InferenceEngine>(
     stream: &mut TcpStream,
-    engine: &mut ServerEngine,
+    engine: &mut E,
     tok: &Tokenizer,
     scfg: &ServerConfig,
     cached_tokens: &mut Vec<u32>,
@@ -711,9 +586,9 @@ struct OwnedTurn {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_chat_completions(
+fn handle_chat_completions<E: InferenceEngine>(
     stream: &mut TcpStream,
-    engine: &mut ServerEngine,
+    engine: &mut E,
     tok: &Tokenizer,
     scfg: &ServerConfig,
     cached_tokens: &mut Vec<u32>,
@@ -1041,7 +916,7 @@ fn handle_chat_completions(
         }
         if pending.is_empty() {
             if engine.mtp_enabled() {
-                let res = engine.speculative_step(cur_tok, pos, &mut sampler, &history, |t| {
+                let res = engine.speculative_step(cur_tok, pos, &mut sampler, &history, &|t| {
                     tok.is_eos(t)
                 });
                 total_drafted += res.drafted;

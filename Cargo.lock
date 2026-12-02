@@ -926,16 +926,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "kkama-rust"
+name = "kkama-core"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
  "half",
  "memmap2",
- "metal",
- "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kkama-cuda"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "kkama-core",
+ "rayon",
+]
+
+[[package]]
+name = "kkama-metal"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "kkama-core",
+ "metal",
+ "rayon",
 ]
 
 [[package]]

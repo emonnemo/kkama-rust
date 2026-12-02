@@ -1,4 +1,4 @@
-use crate::gguf::GgufFile;
+use kkama_core::gguf::GgufFile;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]

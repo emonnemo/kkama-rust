@@ -1,5 +1,6 @@
 use crate::config::ModelConfig;
-use crate::gguf::{GgufFile, QK2_0};
+use kkama_core::engine::InferenceEngine;
+use kkama_core::gguf::{GgufFile, QK2_0};
 use metal::{
     Buffer, CommandQueue, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device,
     MTLResourceOptions, MTLSize,
@@ -752,6 +753,28 @@ impl MetalEngine {
                 self.cfg.vocab_size,
             )
         }
+    }
+}
+
+impl InferenceEngine for MetalEngine {
+    fn model_id(&self) -> &str {
+        "Ternary-Bonsai-8B"
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn state_ram_mb(&self) -> f64 {
+        self.kv_cache_mb
+    }
+
+    fn prefill_from(&mut self, tokens: &[u32], start_pos: usize) -> &[f32] {
+        MetalEngine::prefill_from(self, tokens, start_pos, true)
+    }
+
+    fn forward(&mut self, token: u32, pos: usize) -> &[f32] {
+        MetalEngine::forward(self, token, pos)
     }
 }
 

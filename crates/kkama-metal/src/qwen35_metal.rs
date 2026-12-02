@@ -1,6 +1,7 @@
-use crate::gguf::GgufFile;
 use crate::qwen35::Qwen35Config;
-use crate::sampler::Sampler;
+use kkama_core::engine::{InferenceEngine, RecurrentCheckpoint, SpecStepResult};
+use kkama_core::gguf::GgufFile;
+use kkama_core::sampler::Sampler;
 use metal::{
     Buffer, CommandQueue, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device,
     FunctionConstantValues, MTLDataType, MTLResourceOptions, MTLSize,
@@ -13,25 +14,6 @@ const SHADER_SOURCE: &str = include_str!("shaders/bonsai_qwen35.metal");
 const PTQ1_LANE_ACT_BYTES: usize = 32;
 const PREFILL_CHUNK: usize = 128;
 const MAX_MTP_DRAFT: usize = 7;
-
-pub struct SpecStepResult {
-    /// Newly produced tokens: `[accepted_draft_1, ..., accepted_draft_m, next_token]`.
-    /// Length is `1..=(k + 1)`. All tokens except the last have already been committed
-    /// into trunk KV + GDN state along with the input `anchor_tok`; the last token is
-    /// the uncommitted next anchor token.
-    pub tokens: Vec<u32>,
-    pub drafted: usize,
-    pub accepted: usize,
-}
-
-/// Snapshot of Qwen3.5's recurrent GDN state (+ MTP pending_h) at a prompt prefix boundary.
-/// Full-Attention and MTP Q8_0 KV caches are append-only by position and need no copying.
-pub struct RecurrentCheckpoint {
-    pub tokens: Vec<u32>,
-    conv_bytes: Vec<u8>,
-    ssm_bytes: Vec<u8>,
-    mtp_pending_h: Vec<f32>,
-}
 
 struct MtpOffsets {
     enorm: u64,
@@ -2595,5 +2577,66 @@ impl Qwen35MetalEngine {
             drafted: k,
             accepted: n_acc,
         }
+    }
+}
+
+impl InferenceEngine for Qwen35MetalEngine {
+    fn model_id(&self) -> &str {
+        "Ternary-Bonsai-2.5-27B"
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn state_ram_mb(&self) -> f64 {
+        self.state_ram_mb
+    }
+
+    fn is_recurrent(&self) -> bool {
+        true
+    }
+
+    fn reset_state(&mut self) {
+        Qwen35MetalEngine::reset_state(self);
+    }
+
+    fn prefill_prefix_no_logits(&mut self, tokens: &[u32], start_pos: usize) {
+        Qwen35MetalEngine::prefill_prefix_no_logits(self, tokens, start_pos);
+    }
+
+    fn save_checkpoint_slot(&self, tokens: &[u32], slot: &mut Option<RecurrentCheckpoint>) {
+        if let Some(existing) = slot.as_mut() {
+            self.save_checkpoint_into(tokens, existing);
+        } else {
+            *slot = Some(self.save_checkpoint(tokens));
+        }
+    }
+
+    fn restore_checkpoint(&mut self, ckpt: &RecurrentCheckpoint) {
+        Qwen35MetalEngine::restore_checkpoint(self, ckpt);
+    }
+
+    fn prefill_from(&mut self, tokens: &[u32], start_pos: usize) -> &[f32] {
+        Qwen35MetalEngine::prefill_from(self, tokens, start_pos)
+    }
+
+    fn forward(&mut self, token: u32, pos: usize) -> &[f32] {
+        Qwen35MetalEngine::forward(self, token, pos)
+    }
+
+    fn mtp_draft_k(&self) -> usize {
+        Qwen35MetalEngine::mtp_draft_k(self)
+    }
+
+    fn speculative_step(
+        &mut self,
+        anchor_tok: u32,
+        pos: usize,
+        sampler: &mut Sampler,
+        history: &[u32],
+        is_eos: &dyn Fn(u32) -> bool,
+    ) -> SpecStepResult {
+        Qwen35MetalEngine::speculative_step(self, anchor_tok, pos, sampler, history, is_eos)
     }
 }

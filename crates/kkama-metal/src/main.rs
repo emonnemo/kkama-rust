@@ -1,31 +1,26 @@
 mod config;
 mod cpu;
-mod gguf;
 #[cfg(target_os = "macos")]
 mod metal_backend;
 mod qwen35;
 #[cfg(target_os = "macos")]
 mod qwen35_metal;
-mod sampler;
-#[cfg(target_os = "macos")]
-mod server;
-mod tokenizer;
 
 use config::ModelConfig;
 use cpu::CpuEngine;
-use gguf::{GgufFile, Q2Layout};
+use kkama_core::gguf::{GgufFile, Q2Layout};
+use kkama_core::sampler::Sampler;
+#[cfg(target_os = "macos")]
+use kkama_core::server::{ServerConfig, serve};
+use kkama_core::tokenizer::Tokenizer;
 #[cfg(target_os = "macos")]
 use metal_backend::MetalEngine;
 use qwen35::{Qwen35Config, Qwen35CpuEngine};
 #[cfg(target_os = "macos")]
 use qwen35_metal::Qwen35MetalEngine;
-use sampler::Sampler;
-#[cfg(target_os = "macos")]
-use server::{ServerConfig, run_server, run_server_qwen35};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::time::Instant;
-use tokenizer::Tokenizer;
 
 const DEFAULT_MODEL_PATH: &str = "./models/Ternary-Bonsai-8B-gguf/Ternary-Bonsai-8B-Q2_0.gguf";
 
@@ -216,7 +211,9 @@ fn main() -> Result<(), String> {
                 default_thinking: args.thinking,
                 mtp_draft_k: 0,
             };
-            return run_server(&gguf, cfg, &tok, scfg);
+            let t_init = Instant::now();
+            let engine = MetalEngine::new(&gguf, cfg, scfg.max_ctx)?;
+            return serve(engine, &tok, scfg, t_init);
         }
         #[cfg(not(target_os = "macos"))]
         return Err("--serve currently requires the Metal backend on macOS".into());
@@ -562,7 +559,9 @@ fn run_qwen35(
                 default_thinking: args.thinking,
                 mtp_draft_k: args.mtp_draft_k,
             };
-            return run_server_qwen35(gguf, cfg, tok, scfg);
+            let t_init = Instant::now();
+            let engine = Qwen35MetalEngine::new(gguf, cfg, scfg.max_ctx, scfg.mtp_draft_k)?;
+            return serve(engine, tok, scfg, t_init);
         }
         #[cfg(not(target_os = "macos"))]
         return Err("--serve currently requires the Metal backend on macOS".into());

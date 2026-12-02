@@ -1,4 +1,4 @@
-use crate::gguf::{
+use kkama_core::gguf::{
     BLOCK_PTQ1_0_BYTES, GgufFile, GgufValue, QK_PTQ1_0, dequantize_row_ptq1_0, dot_ptq1_0_f32,
 };
 use half::f16;

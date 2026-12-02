@@ -1,0 +1,15 @@
+[package]
+name = "kkama-cuda"
+version = "0.1.0"
+edition = "2024"
+description = "Rust + CUDA + AVX-512/AVX2 hybrid MoE inference engine for Qwen3.6/3.5-35B-A3B on 8GB VRAM + 32GB DDR5"
+repository = "https://github.com/emonnemo/kkama-rust"
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+kkama-core = { path = "../kkama-core" }
+half = "2.4"
+rayon = "1.10"

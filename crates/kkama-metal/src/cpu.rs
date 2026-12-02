@@ -1,5 +1,5 @@
 use crate::config::ModelConfig;
-use crate::gguf::{
+use kkama_core::gguf::{
     BLOCK_Q2_0_BYTES, GgufFile, Q2Layout, QK2_0, dequantize_row_q2_0, dot_q2_0_f32,
 };
 use half::f16;

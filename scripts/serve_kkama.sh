@@ -5,7 +5,7 @@ MODEL="${MODEL:-./models/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PTQ1
 PORT="${PORT:-8080}"
 CTX="${CTX:-16384}"
 
-exec ./target/release/kkama-rust \
+exec ./target/release/kkama-metal \
   -m "$MODEL" \
   --serve \
   -c "$CTX" \
