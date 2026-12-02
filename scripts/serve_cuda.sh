@@ -7,7 +7,19 @@ PORT="${PORT:-8080}"
 CTX="${CTX:-32768}"
 THREADS="${THREADS:-12}"
 
-exec ./target/release/kkama-cuda \
+BIN=""
+if [ -x "./target/release/kkama-cuda" ]; then
+  BIN="./target/release/kkama-cuda"
+fi
+if command -v kkama-cuda >/dev/null 2>&1; then
+  INSTALLED="$(command -v kkama-cuda)"
+  if [ -z "$BIN" ] || [ "$INSTALLED" -nt "$BIN" ]; then
+    BIN="$INSTALLED"
+  fi
+fi
+: "${BIN:=./target/release/kkama-cuda}"
+
+exec "$BIN" \
   -m "$MODEL" \
   --serve \
   --host "$HOST" \

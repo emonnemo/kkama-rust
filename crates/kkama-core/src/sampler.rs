@@ -54,7 +54,8 @@ impl Sampler {
             logits
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| {
+                .map(|(i, &raw)| {
+                    let v = if raw.is_finite() { raw } else { -1e30 };
                     let id = i as u32;
                     let adj = if seen.contains(&id) {
                         if v > 0.0 { v / p } else { v * p }
@@ -68,7 +69,10 @@ impl Sampler {
             logits
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| (i as u32, v / self.temp))
+                .map(|(i, &raw)| {
+                    let v = if raw.is_finite() { raw } else { -1e30 };
+                    (i as u32, v / self.temp)
+                })
                 .collect()
         };
 
@@ -190,11 +194,26 @@ impl Sampler {
             return argmax(logits);
         }
 
+        let mut non_finite = 0usize;
         let mut pairs: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
-            .map(|(i, &v)| (i as u32, v / self.temp))
+            .map(|(i, &raw)| {
+                let v = if raw.is_finite() {
+                    raw
+                } else {
+                    non_finite += 1;
+                    -1e30
+                };
+                (i as u32, v / self.temp)
+            })
             .collect();
+        if non_finite > 0 {
+            eprintln!(
+                "[sampler] WARNING: {non_finite}/{} non-finite logits detected (NaN/Inf)",
+                logits.len()
+            );
+        }
 
         let k = if self.top_k > 0 && self.top_k < pairs.len() {
             self.top_k

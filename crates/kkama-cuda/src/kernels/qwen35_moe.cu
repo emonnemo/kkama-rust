@@ -55,8 +55,8 @@ __device__ __constant__ int8_t KVALUES_IQ4NL[16] = {
 // Grid: (cols / 32, 1, 1), Block: (32, 1, 1)
 // ============================================================================
 
-struct __align__(4) BlockQ8_1 {
-    __half2 ds;      // x = d (scale), y = s = d * sum(qs)
+struct __align__(8) BlockQ8_1 {
+    float2  ds;      // x = d (scale), y = s = d * sum(qs) in FP32 (prevents FP16 overflow -> NaN)
     int8_t  qs[32];
 };
 
@@ -86,7 +86,7 @@ extern "C" __global__ void quantize_f32_to_q8_1(
 
     out[b].qs[lane] = (int8_t)q;
     if (lane == 0) {
-        out[b].ds = __floats2half2_rn(d, d * (float)sum_q);
+        out[b].ds = make_float2(d, d * (float)sum_q);
     }
 }
 
@@ -199,7 +199,7 @@ extern "C" __global__ void gemv_q8_0_q8_1(
     for (int b = blk_lane; b < n_blocks; b += 4) {
         const uint8_t* blk = wrow + (size_t)b * 34;
         float dw = load_f16_le(blk);
-        float dx = __half2float(x_q8[b].ds.x);
+        float dx = x_q8[b].ds.x;
 
         // Load 4 int8 weights (handles 2-byte aligned offset blk + 2 + sub cleanly)
         const uint16_t* w16 = (const uint16_t*)(blk + 2 + sub);
@@ -562,8 +562,8 @@ __device__ __forceinline__ float dot_q4_k_row_warp(
         int dot0 = __dp4a(q_lo, x0, 0);
         int dot1 = __dp4a(q_hi, x1, 0);
 
-        float2 ds0 = __half22float2(xb0->ds);
-        float2 ds1 = __half22float2(xb1->ds);
+        float2 ds0 = xb0->ds;
+        float2 ds1 = xb1->ds;
 
         float val = d * ((float)sc1 * ds0.x * (float)dot0 + (float)sc2 * ds1.x * (float)dot1);
         if ((lane & 7) == 0) {
@@ -612,8 +612,8 @@ __device__ __forceinline__ float dot_q5_k_row_warp(
         int dot0 = __dp4a(q_lo, x0, 0);
         int dot1 = __dp4a(q_hi, x1, 0);
 
-        float2 ds0 = __half22float2(xb0->ds);
-        float2 ds1 = __half22float2(xb1->ds);
+        float2 ds0 = xb0->ds;
+        float2 ds1 = xb1->ds;
 
         float val = d * ((float)sc1 * ds0.x * (float)dot0 + (float)sc2 * ds1.x * (float)dot1);
         if ((lane & 7) == 0) {
@@ -769,7 +769,7 @@ extern "C" __global__ void fused_q8_0_gate_up_swiglu(
     for (int b = blk_lane; b < n_blocks; b += 4) {
         const uint8_t* bg = wg + (size_t)b * 34;
         const uint8_t* bu = wu + (size_t)b * 34;
-        float dx = __half2float(x_q8[b].ds.x);
+        float dx = x_q8[b].ds.x;
         int x4 = *(const int*)(x_q8[b].qs + sub);
 
         const uint16_t* wg16 = (const uint16_t*)(bg + 2 + sub);
@@ -1100,8 +1100,8 @@ extern "C" __global__ void gdn_conv1d_silu_l2(
 }
 
 // Coalesced GDN recurrent update + per-head gated RMSNorm.
-// ssm_state is stored column-major per head: [n_v, s_dim (col c), s_dim (row r)] in FP16
-// so thread `r` (`0..128`) has 100% coalesced unit-stride reads & writes!
+// ssm_state is stored column-major per head: [n_v, s_dim (col c), s_dim (row r)] in FP32
+// so thread `r` (`0..128`) has 100% coalesced unit-stride reads & writes without FP16 overflow!
 // Grid: (n_v, 1, 1), Block: (128, 1, 1)
 extern "C" __global__ void gdn_step_norm_gated(
     const float* __restrict__ conv_out,
@@ -1109,7 +1109,7 @@ extern "C" __global__ void gdn_step_norm_gated(
     const float* __restrict__ decay_arr,
     const float* __restrict__ beta_arr,
     const float* __restrict__ ssm_norm,
-    __half* __restrict__ ssm_state,
+    float* __restrict__ ssm_state,
     float* __restrict__ norm_gated_out,
     int n_k,
     int s_dim,
@@ -1133,12 +1133,12 @@ extern "C" __global__ void gdn_step_norm_gated(
     float decay = decay_arr[h];
     float bh    = beta_arr[h];
 
-    __half* S_h = ssm_state + (size_t)h * (size_t)(s_dim * s_dim);
+    float* S_h = ssm_state + (size_t)h * (size_t)(s_dim * s_dim);
 
     // Pass 1: decay S and compute sk = sum_c (S[c][r] * decay * k[c])
     float sk = 0.0f;
     for (int c = 0; c < s_dim; ++c) {
-        float val = __half2float(S_h[c * s_dim + r]) * decay;
+        float val = S_h[c * s_dim + r] * decay;
         sk += val * s_k[c];
     }
 
@@ -1147,8 +1147,8 @@ extern "C" __global__ void gdn_step_norm_gated(
     // Pass 2: update S[c][r] = val + k[c] * delta and compute oq = sum_c S_new[c][r] * q[c]
     float oq = 0.0f;
     for (int c = 0; c < s_dim; ++c) {
-        float val = __half2float(S_h[c * s_dim + r]) * decay + s_k[c] * delta;
-        S_h[c * s_dim + r] = __float2half(val);
+        float val = S_h[c * s_dim + r] * decay + s_k[c] * delta;
+        S_h[c * s_dim + r] = val;
         oq += val * s_q[c];
     }
 
@@ -1692,7 +1692,7 @@ extern "C" __global__ void quantize_f32_to_q8_1_batch(
     BlockQ8_1* dst = out_batch + (size_t)t * n_blk + b;
     dst->qs[lane] = (int8_t)q;
     if (lane == 0) {
-        dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        dst->ds = make_float2(d, d * (float)sum_q);
     }
 }
 
@@ -1733,7 +1733,7 @@ extern "C" __global__ void gemm_q8_0_q8_1_batch(
         for (int ti = 0; ti < 8; ++ti) {
             if (ti < bt) {
                 const BlockQ8_1* xb = x_q8_batch + (size_t)(t_base + ti) * n_blocks + b;
-                float dx = __half2float(xb->ds.x);
+                float dx = xb->ds.x;
                 int x4   = *(const int*)(xb->qs + sub);
                 acc[ti] += (dw * dx) * (float)__dp4a(w4, x4, 0);
             }
@@ -1836,7 +1836,7 @@ extern "C" __global__ void fused_q8_0_gate_up_swiglu_batch(
         for (int ti = 0; ti < 8; ++ti) {
             if (ti < bt) {
                 const BlockQ8_1* xb = x_q8_batch + (size_t)(t_base + ti) * n_blocks + b;
-                float dx = __half2float(xb->ds.x);
+                float dx = xb->ds.x;
                 int x4   = *(const int*)(xb->qs + sub);
                 sg[ti] += (dwg * dx) * (float)__dp4a(wg4, x4, 0);
                 su[ti] += (dwu * dx) * (float)__dp4a(wu4, x4, 0);
@@ -1969,8 +1969,8 @@ extern "C" __global__ void gdn_conv1d_silu_l2_batch(
     conv_state[2 * conv_ch + ch] = c2;
 }
 
-// Register-resident batched GDN step: holds all 128 FP16 state elements (64 half2 regs)
-// per thread across the ENTIRE B-token chunk -> B x less DRAM traffic!
+// Register-resident batched GDN step: holds all 128 FP32 state elements
+// per thread across the ENTIRE B-token chunk -> B x less DRAM traffic and zero FP16 overflow!
 // Grid: (n_v=32, 1, 1), Block: (128, 1, 1)
 extern "C" __global__ void gdn_step_norm_gated_batch(
     const float* __restrict__ conv_out_batch,
@@ -1978,7 +1978,7 @@ extern "C" __global__ void gdn_step_norm_gated_batch(
     const float* __restrict__ decay_batch,
     const float* __restrict__ beta_batch,
     const float* __restrict__ ssm_norm,
-    __half* __restrict__ ssm_state,
+    float* __restrict__ ssm_state,
     float* __restrict__ norm_gated_batch,
     int n_k,
     int n_v,
@@ -1999,13 +1999,13 @@ extern "C" __global__ void gdn_step_norm_gated_batch(
     float q_scale = rsqrtf((float)s_dim);
     float norm_w  = ssm_norm[r];
 
-    __half* S_h = ssm_state + (size_t)h * (size_t)(s_dim * s_dim);
+    float* S_h = ssm_state + (size_t)h * (size_t)(s_dim * s_dim);
 
-    // Load 128 state values into 64 half2 registers ONCE!
-    __half2 s_reg[64];
+    // Load 128 FP32 state values into registers ONCE!
+    float s_reg[128];
     #pragma unroll
-    for (int c2 = 0; c2 < 64; ++c2) {
-        s_reg[c2] = __halves2half2(S_h[(2 * c2) * s_dim + r], S_h[(2 * c2 + 1) * s_dim + r]);
+    for (int c = 0; c < 128; ++c) {
+        s_reg[c] = S_h[c * s_dim + r];
     }
 
     for (int t = 0; t < B; ++t) {
@@ -2020,20 +2020,17 @@ extern "C" __global__ void gdn_step_norm_gated_batch(
 
         float sk = 0.0f;
         #pragma unroll
-        for (int c2 = 0; c2 < 64; ++c2) {
-            float2 sv = __half22float2(s_reg[c2]);
-            sk += (sv.x * decay) * s_k[2 * c2] + (sv.y * decay) * s_k[2 * c2 + 1];
+        for (int c = 0; c < 128; ++c) {
+            sk += (s_reg[c] * decay) * s_k[c];
         }
 
         float delta = (vh - sk) * bh;
         float oq = 0.0f;
         #pragma unroll
-        for (int c2 = 0; c2 < 64; ++c2) {
-            float2 sv = __half22float2(s_reg[c2]);
-            float v0 = sv.x * decay + s_k[2 * c2]     * delta;
-            float v1 = sv.y * decay + s_k[2 * c2 + 1] * delta;
-            s_reg[c2] = __floats2half2_rn(v0, v1);
-            oq += v0 * s_q[2 * c2] + v1 * s_q[2 * c2 + 1];
+        for (int c = 0; c < 128; ++c) {
+            float v = s_reg[c] * decay + s_k[c] * delta;
+            s_reg[c] = v;
+            oq += v * s_q[c];
         }
 
         float ss = warp_reduce_sum(oq * oq);
@@ -2051,11 +2048,10 @@ extern "C" __global__ void gdn_step_norm_gated_batch(
         norm_gated_batch[(size_t)t * d_inner + h * s_dim + r] = (zv / (1.0f + expf(-zv))) * normed;
     }
 
-    // Write final state back ONCE!
+    // Write final FP32 state back ONCE!
     #pragma unroll
-    for (int c2 = 0; c2 < 64; ++c2) {
-        S_h[(2 * c2)     * s_dim + r] = __low2half(s_reg[c2]);
-        S_h[(2 * c2 + 1) * s_dim + r] = __high2half(s_reg[c2]);
+    for (int c = 0; c < 128; ++c) {
+        S_h[c * s_dim + r] = s_reg[c];
     }
 }
 
@@ -2416,8 +2412,8 @@ extern "C" __global__ void fused_q4_k_gate_up_swiglu_indexed(
                 const BlockQ8_1* xb1 = xb0 + 1;
                 int x0 = *(const int*)(xb0->qs + l4);
                 int x1 = *(const int*)(xb1->qs + l4);
-                float2 ds0 = __half22float2(xb0->ds);
-                float2 ds1 = __half22float2(xb1->ds);
+                float2 ds0 = xb0->ds;
+                float2 ds1 = xb1->ds;
 
                 float vg = dg * ((float)scg1 * ds0.x * (float)__dp4a(qg_lo, x0, 0)
                                + (float)scg2 * ds1.x * (float)__dp4a(qg_hi, x1, 0));
@@ -2496,8 +2492,8 @@ extern "C" __global__ void gemm_q5_k_weighted_scatter_add(
                 const BlockQ8_1* xb1 = xb0 + 1;
                 int x0 = *(const int*)(xb0->qs + l4);
                 int x1 = *(const int*)(xb1->qs + l4);
-                float2 ds0 = __half22float2(xb0->ds);
-                float2 ds1 = __half22float2(xb1->ds);
+                float2 ds0 = xb0->ds;
+                float2 ds1 = xb1->ds;
                 float val = d * ((float)sc1 * ds0.x * (float)__dp4a(q_lo, x0, 0)
                                + (float)sc2 * ds1.x * (float)__dp4a(q_hi, x1, 0));
                 if (is_l0) {
@@ -2567,8 +2563,8 @@ extern "C" __global__ void gemm_q4_k_weighted_scatter_add(
                 const BlockQ8_1* xb1 = xb0 + 1;
                 int x0 = *(const int*)(xb0->qs + l4);
                 int x1 = *(const int*)(xb1->qs + l4);
-                float2 ds0 = __half22float2(xb0->ds);
-                float2 ds1 = __half22float2(xb1->ds);
+                float2 ds0 = xb0->ds;
+                float2 ds1 = xb1->ds;
                 float val = d * ((float)sc1 * ds0.x * (float)__dp4a(q_lo, x0, 0)
                                + (float)sc2 * ds1.x * (float)__dp4a(q_hi, x1, 0));
                 if (is_l0) {
@@ -2792,8 +2788,8 @@ extern "C" __global__ void gdn_step_norm_gated_verify(
     const float* __restrict__ decay_batch,
     const float* __restrict__ beta_batch,
     const float* __restrict__ ssm_norm,
-    __half* __restrict__ ssm_state,       // live state [n_v, 128, 128]
-    __half* __restrict__ ssm_snaps,       // [B, n_v, 128, 128]
+    float* __restrict__ ssm_state,       // live state [n_v, 128, 128] FP32
+    float* __restrict__ ssm_snaps,       // [B, n_v, 128, 128] FP32
     float* __restrict__ norm_gated_batch,
     int n_k,
     int n_v,
@@ -2816,12 +2812,12 @@ extern "C" __global__ void gdn_step_norm_gated_verify(
 
     size_t head_elems = (size_t)s_dim * s_dim;
     size_t snap_elems = (size_t)n_v * head_elems;
-    __half* S_h = ssm_state + (size_t)h * head_elems;
+    float* S_h = ssm_state + (size_t)h * head_elems;
 
-    __half2 s_reg[64];
+    float s_reg[128];
     #pragma unroll
-    for (int c2 = 0; c2 < 64; ++c2) {
-        s_reg[c2] = __halves2half2(S_h[(2 * c2) * s_dim + r], S_h[(2 * c2 + 1) * s_dim + r]);
+    for (int c = 0; c < 128; ++c) {
+        s_reg[c] = S_h[c * s_dim + r];
     }
 
     for (int t = 0; t < B; ++t) {
@@ -2836,24 +2832,19 @@ extern "C" __global__ void gdn_step_norm_gated_verify(
 
         float sk = 0.0f;
         #pragma unroll
-        for (int c2 = 0; c2 < 64; ++c2) {
-            float2 sv = __half22float2(s_reg[c2]);
-            sk += (sv.x * decay) * s_k[2 * c2] + (sv.y * decay) * s_k[2 * c2 + 1];
+        for (int c = 0; c < 128; ++c) {
+            sk += (s_reg[c] * decay) * s_k[c];
         }
 
         float delta = (vh - sk) * bh;
         float oq = 0.0f;
-        __half* S_snap = ssm_snaps + (size_t)t * snap_elems + (size_t)h * head_elems;
+        float* S_snap = ssm_snaps + (size_t)t * snap_elems + (size_t)h * head_elems;
         #pragma unroll
-        for (int c2 = 0; c2 < 64; ++c2) {
-            float2 sv = __half22float2(s_reg[c2]);
-            float v0 = sv.x * decay + s_k[2 * c2]     * delta;
-            float v1 = sv.y * decay + s_k[2 * c2 + 1] * delta;
-            __half2 hv = __floats2half2_rn(v0, v1);
-            s_reg[c2] = hv;
-            S_snap[(2 * c2)     * s_dim + r] = __low2half(hv);
-            S_snap[(2 * c2 + 1) * s_dim + r] = __high2half(hv);
-            oq += v0 * s_q[2 * c2] + v1 * s_q[2 * c2 + 1];
+        for (int c = 0; c < 128; ++c) {
+            float v = s_reg[c] * decay + s_k[c] * delta;
+            s_reg[c] = v;
+            S_snap[c * s_dim + r] = v;
+            oq += v * s_q[c];
         }
 
         float ss = warp_reduce_sum(oq * oq);
@@ -2872,9 +2863,8 @@ extern "C" __global__ void gdn_step_norm_gated_verify(
     }
 
     #pragma unroll
-    for (int c2 = 0; c2 < 64; ++c2) {
-        S_h[(2 * c2)     * s_dim + r] = __low2half(s_reg[c2]);
-        S_h[(2 * c2 + 1) * s_dim + r] = __high2half(s_reg[c2]);
+    for (int c = 0; c < 128; ++c) {
+        S_h[c * s_dim + r] = s_reg[c];
     }
 }
 

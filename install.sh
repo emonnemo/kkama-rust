@@ -49,9 +49,9 @@ install_pkg() {
 
     echo "==> Installing $pkg..."
     if [ "$LOCAL_CHECKOUT" = true ]; then
-        "$CARGO_BIN" install --path "$SCRIPT_DIR/$rel_path" --force "${extra_args[@]}"
+        "$CARGO_BIN" install --path "$SCRIPT_DIR/$rel_path" --force ${extra_args[@]+"${extra_args[@]}"}
     else
-        "$CARGO_BIN" install --git "$REPO_URL" "$pkg" --force "${extra_args[@]}"
+        "$CARGO_BIN" install --git "$REPO_URL" "$pkg" --force ${extra_args[@]+"${extra_args[@]}"}
     fi
 
     link_bin "$pkg" "$CARGO_BIN_DIR/$pkg"
@@ -99,11 +99,18 @@ case "$TARGET" in
     agent|kkama-agent)
         install_pkg "kkama-agent" "crates/kkama-agent"
         ;;
-    metal|kkama-metal|engine|server|kkama-rust)
+    metal|kkama-metal)
         install_metal
         ;;
     cuda|kkama-cuda|nvidia)
         install_cuda
+        ;;
+    engine|server|kkama-rust)
+        if [ "$OS_NAME" = "Darwin" ]; then
+            install_metal
+        else
+            install_cuda
+        fi
         ;;
     -h|--help)
         echo "Usage: ./install.sh [all|agent|metal|cuda]"

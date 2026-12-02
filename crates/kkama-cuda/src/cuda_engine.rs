@@ -754,13 +754,13 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             });
         }
 
-        // Allocate Q8_0 KV caches (10 full-attn layers) & FP16 GDN states (30 recurrent layers)
+        // Allocate Q8_0 KV caches (10 full-attn layers) & FP32 GDN states (30 recurrent layers)
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
         let kv_layer_bytes = max_ctx * kv_dim;
         let kv_scale_bytes = max_ctx * cfg.n_kv_heads * 2;
         let conv_ch = cfg.conv_channels();
         let conv_state_bytes = (cfg.ssm_conv_kernel - 1) * conv_ch * 4;
-        let ssm_state_bytes = cfg.ssm_dt_rank * cfg.ssm_state_size * cfg.ssm_state_size * 2;
+        let ssm_state_bytes = cfg.ssm_dt_rank * cfg.ssm_state_size * cfg.ssm_state_size * 4;
 
         let mut k_caches = Vec::with_capacity(attn_idx);
         let mut v_caches = Vec::with_capacity(attn_idx);
@@ -794,8 +794,8 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             .max(cfg.ssm_inner_size)
             .max(cfg.shared_ffn_size)
             .max(cfg.expert_ffn_size);
-        let x_q8_buf = ctx.alloc_zeroed((max_q8_dim / 32) * 36)?;
-        let act_q8_buf = ctx.alloc_zeroed((max_q8_dim / 32) * 36)?;
+        let x_q8_buf = ctx.alloc_zeroed((max_q8_dim / 32) * 40)?;
+        let act_q8_buf = ctx.alloc_zeroed((max_q8_dim / 32) * 40)?;
         let qkv_buf = ctx.alloc_zeroed(conv_ch * 4)?;
         let z_buf = ctx.alloc_zeroed(cfg.ssm_inner_size * 4)?;
         let alpha_raw_buf = ctx.alloc_zeroed(cfg.ssm_dt_rank * 2 * 4)?;
@@ -833,8 +833,8 @@ impl<'a> Qwen35MoECudaEngine<'a> {
         let token_ids_batch = ctx.alloc_zeroed(PREFILL_CHUNK * 4)?;
         let x_batch = ctx.alloc_zeroed(PREFILL_CHUNK * hidden * 4)?;
         let x_norm_batch = ctx.alloc_zeroed(PREFILL_CHUNK * hidden * 4)?;
-        let x_q8_batch = ctx.alloc_zeroed(PREFILL_CHUNK * (max_q8_dim / 32) * 36)?;
-        let act_q8_batch = ctx.alloc_zeroed(PREFILL_CHUNK * (max_q8_dim / 32) * 36)?;
+        let x_q8_batch = ctx.alloc_zeroed(PREFILL_CHUNK * (max_q8_dim / 32) * 40)?;
+        let act_q8_batch = ctx.alloc_zeroed(PREFILL_CHUNK * (max_q8_dim / 32) * 40)?;
         let qkv_batch = ctx.alloc_zeroed(PREFILL_CHUNK * conv_ch * 4)?;
         let z_batch = ctx.alloc_zeroed(PREFILL_CHUNK * cfg.ssm_inner_size * 4)?;
         let alpha_raw_batch = ctx.alloc_zeroed(PREFILL_CHUNK * cfg.ssm_dt_rank * 2 * 4)?;
