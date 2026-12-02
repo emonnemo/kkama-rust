@@ -1277,6 +1277,8 @@ extern "C" __global__ void full_qk_norm_rope_kv_q8(
         }
         __syncthreads();
         float ks = s_red[0];
+        // Ensure every warp has read `ks` before Warp 0 reuses `s_red` for V quantization.
+        __syncthreads();
         float k_inv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         int qk = __float2int_rn(k_rot * k_inv);
         qk = max(-127, min(127, qk));
@@ -1566,6 +1568,25 @@ extern "C" __global__ void embed_lookup_batch(
             int qv = sub ? (qb >> 4) : (qb & 0x0F);
             out[(b << 8) + tid] = d * (float)sc * (float)qv - dmin * (float)m;
         }
+    } else if (ggml_type == 13) { // Q5_K
+        int n_blocks = hidden >> 8;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = row + (size_t)b * 176;
+            float d = load_f16_le(blk);
+            float dmin = load_f16_le(blk + 2);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* qs = blk + 48;
+            int chunk = tid >> 6;
+            int sub   = (tid >> 5) & 1;
+            int l     = tid & 31;
+            uint8_t sc, m;
+            get_scale_min_k4(chunk * 2 + sub, scales, sc, m);
+            uint8_t qb = qs[chunk * 32 + l];
+            uint8_t umask = (uint8_t)(1u << (2 * chunk + sub));
+            int qv = (sub ? (qb >> 4) : (qb & 0x0F)) + ((qh[l] & umask) ? 16 : 0);
+            out[(b << 8) + tid] = d * (float)sc * (float)qv - dmin * (float)m;
+        }
     } else if (ggml_type == 14) {
         int n_blocks = hidden >> 8;
         for (int b = 0; b < n_blocks; ++b) {
@@ -1587,6 +1608,24 @@ extern "C" __global__ void embed_lookup_batch(
             int hi2 = (qh_h[l] >> (2 * qgrp)) & 3;
             int qv = (lo4 | (hi2 << 4)) - 32;
             out[(b << 8) + tid] = d * (float)sc_h[is + 2 * qgrp] * (float)qv;
+        }
+    } else if (ggml_type == 23) { // IQ4_XS
+        int n_blocks = hidden >> 8;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = row + (size_t)b * 136;
+            float d = load_f16_le(blk);
+            uint16_t scales_h = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+            const uint8_t* scales_l = blk + 4;
+            const uint8_t* qs = blk + 8;
+            int ib  = tid >> 5;
+            int sub = (tid >> 4) & 1;
+            int j   = tid & 15;
+            int ls_lo = (scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F;
+            int ls_hi = (scales_h >> (2 * ib)) & 3;
+            float dl = d * (float)((ls_lo | (ls_hi << 4)) - 32);
+            uint8_t qb = qs[ib * 16 + j];
+            int idx = sub ? (qb >> 4) : (qb & 0x0F);
+            out[(b << 8) + tid] = dl * (float)KVALUES_IQ4NL[idx];
         }
     }
 }
@@ -1919,6 +1958,8 @@ extern "C" __global__ void gdn_conv1d_silu_l2_batch(
             }
             __syncthreads();
             v = s_buf[d] * s_red[0];
+            // Prevent Warp 0 from overwriting `s_red[0]` on iteration `t + 1` before Warps 1..3 read it!
+            __syncthreads();
         }
         conv_out_batch[(size_t)t * conv_ch + ch] = v;
     }
@@ -2120,6 +2161,8 @@ extern "C" __global__ void full_qk_norm_rope_kv_q8_batch(
         }
         __syncthreads();
         float ks = s_red[0];
+        // Ensure every warp has read `ks` before Warp 0 reuses `s_red` for V quantization.
+        __syncthreads();
         float k_inv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         int qk = max(-127, min(127, __float2int_rn(k_rot * k_inv)));
         k_cache_q8[(size_t)pos * kv_dim + kv_h * head_dim + d] = (int8_t)qk;
@@ -2265,6 +2308,8 @@ extern "C" __global__ void router_topk_softmax_batch(
     }
     __syncthreads();
     float max_v = s_red[0];
+    // Prevent Warp 0 from overwriting `s_red[0]` with `sm` before Warps 1..7 read `max_v`!
+    __syncthreads();
 
     float e  = (tid < n_experts) ? expf(v - max_v) : 0.0f;
     float sm = warp_reduce_sum(e);
@@ -2730,6 +2775,8 @@ extern "C" __global__ void gdn_conv1d_silu_l2_verify(
             }
             __syncthreads();
             v = s_buf[d] * s_red[0];
+            // Prevent Warp 0 from overwriting `s_red[0]` on iteration `t + 1` before Warps 1..3 read it!
+            __syncthreads();
         }
         conv_out_batch[(size_t)t * conv_ch + ch] = v;
     }
@@ -2870,6 +2917,8 @@ extern "C" __global__ void router_topk_softmax(
     }
     __syncthreads();
     float max_v = s_red[0];
+    // Prevent Warp 0 from overwriting `s_red[0]` with `sm` before Warps 1..7 read `max_v`!
+    __syncthreads();
 
     float e = (tid < n_experts) ? expf(v - max_v) : 0.0f;
     float sm = warp_reduce_sum(e);

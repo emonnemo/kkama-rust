@@ -9,6 +9,7 @@ pub struct SessionSummary {
     pub id: String,
     pub path: PathBuf,
     pub model: String,
+    pub max_ctx: Option<usize>,
     pub title: String,
     pub updated_at: u64,
     pub message_count: usize,
@@ -26,12 +27,13 @@ pub struct SessionStore {
     pub path: PathBuf,
     pub cwd: String,
     pub model: String,
+    pub max_ctx: Option<usize>,
     initialized: bool,
     persisted_len: usize,
 }
 
 impl SessionStore {
-    pub fn new_for_cwd(model: &str) -> Result<Self, String> {
+    pub fn new_for_cwd(model: &str, max_ctx: Option<usize>) -> Result<Self, String> {
         let cwd_path = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
         let dir = sessions_dir_for(&cwd_path)?;
         let now = unix_now();
@@ -43,6 +45,7 @@ impl SessionStore {
             path,
             cwd: cwd_path.to_string_lossy().to_string(),
             model: model.to_string(),
+            max_ctx,
             initialized: false,
             persisted_len: 1, // system message at index 0 is regenerated on load
         })
@@ -57,6 +60,7 @@ impl SessionStore {
             path: loaded.summary.path.clone(),
             cwd,
             model: loaded.summary.model.clone(),
+            max_ctx: loaded.summary.max_ctx,
             initialized: true,
             persisted_len: loaded.messages.len().max(1),
         }
@@ -73,13 +77,16 @@ impl SessionStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create sessions dir: {e}"))?;
         }
-        let meta = json!({
+        let mut meta = json!({
             "type": "meta",
             "id": self.id,
             "created_at": unix_now(),
             "cwd": self.cwd,
             "model": self.model,
         });
+        if let Some(ctx) = self.max_ctx {
+            meta["max_ctx"] = json!(ctx);
+        }
         append_jsonl_line(&self.path, &meta)?;
         self.initialized = true;
         Ok(())
@@ -215,6 +222,7 @@ pub fn load_session_from_path(
         .unwrap_or("session")
         .to_string();
     let mut model = String::new();
+    let mut max_ctx: Option<usize> = None;
     let mut updated_at = 0u64;
     let mut title = String::new();
     let mut body_messages: Vec<Value> = Vec::new();
@@ -235,6 +243,11 @@ pub fn load_session_from_path(
                 }
                 if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
                     model = m.to_string();
+                }
+                if let Some(c) = v.get("max_ctx").and_then(|x| x.as_u64()) {
+                    if c > 0 {
+                        max_ctx = Some(c as usize);
+                    }
                 }
                 if let Some(ts) = v.get("created_at").and_then(|x| x.as_u64()) {
                     updated_at = updated_at.max(ts);
@@ -292,6 +305,7 @@ pub fn load_session_from_path(
             id,
             path: path.to_path_buf(),
             model,
+            max_ctx,
             title,
             updated_at,
             message_count,
@@ -409,6 +423,7 @@ mod tests {
             path: path.clone(),
             cwd: "/tmp/demo".into(),
             model: "Ternary-Bonsai-8B".into(),
+            max_ctx: Some(131072),
             initialized: false,
             persisted_len: 1,
         };
@@ -423,6 +438,7 @@ mod tests {
         let loaded = load_session_from_path(&path, "new_sys").unwrap();
         assert_eq!(loaded.messages.len(), 3);
         assert_eq!(loaded.summary.title, "hello world");
+        assert_eq!(loaded.summary.max_ctx, Some(131072));
         assert_eq!(loaded.messages[0]["content"], "new_sys");
 
         // Now simulate compaction replacement

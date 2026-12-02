@@ -66,4 +66,8 @@ pub struct AgentArgs {
     /// Disable automatic conversation compaction when context reaches 85%
     #[arg(long = "no-auto-compact", default_value_t = false)]
     pub no_auto_compact: bool,
+
+    /// Disable TUI mouse capture so the terminal handles native text selection directly
+    #[arg(long = "no-mouse", default_value_t = false)]
+    pub no_mouse: bool,
 }

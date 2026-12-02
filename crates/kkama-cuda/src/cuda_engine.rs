@@ -398,7 +398,10 @@ impl HotExpertCache {
     }
 
     /// Promote a frequently-missed expert into VRAM asynchronously on `copy_stream`.
+    /// Never evicts any slot used or promoted after `safe_evict_before_clock` so `copy_stream`
+    /// can never overwrite weights that `main_stream` is still reading in the current pass.
     /// Returns `true` if an async H2D copy was enqueued.
+    #[allow(clippy::too_many_arguments)]
     fn maybe_promote(
         &mut self,
         layer: usize,
@@ -407,6 +410,7 @@ impl HotExpertCache {
         u: HostExperts<'_>,
         d: HostExperts<'_>,
         stream: &CudaStream,
+        safe_evict_before_clock: u64,
     ) -> Result<bool, String> {
         if self.max_slots == 0 || self.resident.contains_key(&(layer, exp_id)) {
             return Ok(false);
@@ -423,19 +427,23 @@ impl HotExpertCache {
             if self.miss_counts[flat] < 3 {
                 return Ok(false);
             }
-            // Pick a cold victim using a small O(1) sampled LRU probe (16 candidates)
+            // Pick a cold victim using a small O(1) sampled LRU probe (16 candidates),
+            // strictly excluding any slot touched during the current GPU pass.
             let start = (self.step_clock as usize) % self.max_slots;
-            let mut victim = start;
+            let mut victim: Option<usize> = None;
             let mut oldest_step = u64::MAX;
             for probe in 0..16.min(self.max_slots) {
                 let idx = (start + probe * 131) % self.max_slots;
                 if let Some((_, _, last_step, _)) = self.slot_meta[idx] {
-                    if last_step < oldest_step {
+                    if last_step <= safe_evict_before_clock && last_step < oldest_step {
                         oldest_step = last_step;
-                        victim = idx;
+                        victim = Some(idx);
                     }
                 }
             }
+            let Some(victim) = victim else {
+                return Ok(false);
+            };
             if let Some((old_l, old_e, _, _)) = self.slot_meta[victim].take() {
                 self.resident.remove(&(old_l, old_e));
             }
@@ -1202,6 +1210,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
         let mut t_attn_router_acc = 0.0f64;
         let mut t_cpu_moe_acc = 0.0f64;
         let mut any_promoted = false;
+        let safe_evict_before = self.expert_cache.step_clock;
 
         for l in 0..self.cfg.n_layers {
             let t_l0 = Instant::now();
@@ -1856,9 +1865,15 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             if !cpu_misses.is_empty() && self.cached_expert_slots > 0 {
                 let max_promos = if self.expert_cache.is_warming_up() { 2 } else { 1 };
                 for &(eid, _) in cpu_misses.iter().take(max_promos) {
-                    if self.expert_cache
-                        .maybe_promote(l, eid, hg, hu, hd, &self.copy_stream)?
-                    {
+                    if self.expert_cache.maybe_promote(
+                        l,
+                        eid,
+                        hg,
+                        hu,
+                        hd,
+                        &self.copy_stream,
+                        safe_evict_before,
+                    )? {
                         any_promoted = true;
                     }
                 }
@@ -2046,6 +2061,7 @@ impl<'a> Qwen35MoECudaEngine<'a> {
         let hidden = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let mut any_promoted = false;
+        let safe_evict_before = self.expert_cache.step_clock;
 
         // Reusable per-layer routing bucket scratch (avoids 40x256 Vec allocs per chunk!)
         let mut all_buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.cfg.expert_count];
@@ -2592,6 +2608,49 @@ impl<'a> Qwen35MoECudaEngine<'a> {
                         &mut params,
                     )?;
                 }
+            } else {
+                // Fallback for non-Q8_0 shared expert weights (e.g. Q4_K / Q5_K / Q6_K / IQ4_XS)
+                let sh_ffn = self.cfg.shared_ffn_size;
+                for t in 0..b_len {
+                    let x_ptr = self.x_norm_batch.ptr + (t * hidden * 4) as u64;
+                    let g_ptr = self.sh_gate_batch.ptr + (t * sh_ffn * 4) as u64;
+                    self.launch_gemv_raw(
+                        self.layers[l].gate_shexp.buf.ptr,
+                        self.layers[l].gate_shexp.ggml_type,
+                        hidden,
+                        sh_ffn,
+                        x_ptr,
+                        g_ptr,
+                        0,
+                    )?;
+                    self.launch_gemv_raw(
+                        self.layers[l].up_shexp.buf.ptr,
+                        self.layers[l].up_shexp.ggml_type,
+                        hidden,
+                        sh_ffn,
+                        x_ptr,
+                        self.sh_up_buf.ptr,
+                        0,
+                    )?;
+                    let mut gp = g_ptr;
+                    let mut up = self.sh_up_buf.ptr;
+                    let mut ni = sh_ffn as i32;
+                    let mut params: [*mut c_void; 3] = [
+                        &mut gp as *mut _ as *mut c_void,
+                        &mut up as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                    ];
+                    let gx = ((sh_ffn + 255) / 256) as u32;
+                    unsafe {
+                        self.k.swiglu_mul.launch(
+                            (gx, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.main_stream,
+                            &mut params,
+                        )?;
+                    }
+                }
             }
             self.launch_quantize_q8_1_batch(
                 &self.sh_gate_batch,
@@ -2866,9 +2925,15 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             // Warm the Hot-Expert VRAM Cache with the hottest cold experts from this chunk!
             if self.cached_expert_slots > 0 {
                 for &eid in &hot_eids {
-                    if self.expert_cache
-                        .maybe_promote(l, eid, hg, hu, hd, &self.copy_stream)?
-                    {
+                    if self.expert_cache.maybe_promote(
+                        l,
+                        eid,
+                        hg,
+                        hu,
+                        hd,
+                        &self.copy_stream,
+                        safe_evict_before,
+                    )? {
                         any_promoted = true;
                     }
                 }

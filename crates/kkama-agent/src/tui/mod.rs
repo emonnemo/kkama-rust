@@ -1,6 +1,7 @@
 pub mod composer;
 pub mod picker;
 pub mod render;
+pub mod selection;
 pub mod status;
 
 use crate::agent::{
@@ -27,7 +28,8 @@ use std::collections::VecDeque;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -44,6 +46,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
+use selection::{ClickTracker, SelectionMode, TextPos, TextSelection};
 use serde_json::{Value, json};
 use status::{StatusSnapshot, render_status_bar};
 use std::io::{self, Stdout};
@@ -59,15 +62,13 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
+    fn enter(mouse_capture: bool) -> io::Result<Self> {
         enable_raw_mode()?;
         let kb_enhanced = supports_keyboard_enhancement().unwrap_or(false);
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        )?;
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        if mouse_capture {
+            execute!(io::stdout(), EnableMouseCapture)?;
+        }
         if kb_enhanced {
             let _ = execute!(
                 io::stdout(),
@@ -199,9 +200,12 @@ pub struct TuiState {
     temp: f32,
     max_tokens: usize,
     max_ctx: usize,
+    max_ctx_explicit: bool,
+    max_ctx_from_server: bool,
     repeat_penalty: f32,
     max_steps: usize,
     thinking: bool,
+    mouse_capture: bool,
     auto_compact: bool,
     pending_auto_compact: bool,
     mode: PermissionMode,
@@ -210,6 +214,7 @@ pub struct TuiState {
     session: Option<SessionStore>,
     git_status: Option<GitStatus>,
     git_tx: mpsc::UnboundedSender<Option<GitStatus>>,
+    probe_tx: mpsc::UnboundedSender<ServerInfo>,
     checkpoints: Vec<EditCheckpoint>,
     next_checkpoint_seq: usize,
     context_warned: bool,
@@ -224,6 +229,10 @@ pub struct TuiState {
     scroll_offset: usize,
     follow_tail: bool,
     last_chat_height: usize,
+    last_text_area: Rect,
+    live_lines_snapshot: Vec<Line<'static>>,
+    selection: Option<TextSelection>,
+    click_tracker: ClickTracker,
     composer: Composer,
     queued_prompts: VecDeque<String>,
     picker: Option<PopupPicker>,
@@ -251,6 +260,7 @@ impl TuiState {
         initial_session: Option<LoadedSession>,
         git_status: Option<GitStatus>,
         git_tx: mpsc::UnboundedSender<Option<GitStatus>>,
+        probe_tx: mpsc::UnboundedSender<ServerInfo>,
     ) -> Self {
         let mode = if args.auto_approve {
             PermissionMode::Yolo
@@ -269,6 +279,8 @@ impl TuiState {
                 i.filename.clone()
             }
         });
+        let max_ctx_explicit = args.max_ctx.is_some();
+        let max_ctx_from_server = server_info.max_ctx.is_some();
         let banner = TranscriptItem::Banner {
             model: model.clone(),
             base_url: client.base_url().to_string(),
@@ -279,7 +291,15 @@ impl TuiState {
         };
         let session = match &initial_session {
             Some(loaded) => Some(SessionStore::from_loaded(loaded)),
-            None => SessionStore::new_for_cwd(&model).ok(),
+            None => SessionStore::new_for_cwd(
+                &model,
+                if max_ctx_explicit || max_ctx_from_server {
+                    Some(max_ctx)
+                } else {
+                    None
+                },
+            )
+            .ok(),
         };
         let mut state = Self {
             client,
@@ -287,9 +307,12 @@ impl TuiState {
             temp: args.temp,
             max_tokens: args.max_tokens,
             max_ctx,
+            max_ctx_explicit,
+            max_ctx_from_server,
             repeat_penalty: args.repeat_penalty,
             max_steps: args.max_steps,
             thinking: args.thinking,
+            mouse_capture: !args.no_mouse,
             auto_compact: !args.no_auto_compact,
             pending_auto_compact: false,
             mode,
@@ -298,6 +321,7 @@ impl TuiState {
             session,
             git_status,
             git_tx,
+            probe_tx,
             checkpoints: Vec::new(),
             next_checkpoint_seq: 1,
             context_warned: false,
@@ -315,6 +339,10 @@ impl TuiState {
             scroll_offset: 0,
             follow_tail: true,
             last_chat_height: 20,
+            last_text_area: Rect::default(),
+            live_lines_snapshot: Vec::new(),
+            selection: None,
+            click_tracker: ClickTracker::default(),
             composer: Composer::new(),
             queued_prompts: VecDeque::new(),
             picker: None,
@@ -394,6 +422,39 @@ impl TuiState {
         });
     }
 
+    fn trigger_server_probe(&self) {
+        if self.max_ctx_explicit || self.max_ctx_from_server {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.probe_tx.clone();
+        tokio::spawn(async move {
+            let info = client.probe_server().await;
+            let _ = tx.send(info);
+        });
+    }
+
+    fn apply_detected_max_ctx(&mut self, detected: usize) {
+        if self.max_ctx_explicit || detected == 0 {
+            return;
+        }
+        self.max_ctx_from_server = true;
+        if self.max_ctx != detected {
+            self.max_ctx = detected;
+            self.context_warned = false;
+            self.pending_auto_compact = false;
+            if let Some(sess) = self.session.as_mut() {
+                sess.max_ctx = Some(detected);
+            }
+            if let Some(TranscriptItem::Banner { max_ctx: b_ctx, .. }) = self.transcript.first_mut()
+            {
+                *b_ctx = detected;
+                self.cached_lines.clear();
+                self.cached_count = 0;
+            }
+        }
+    }
+
     fn restore_loaded_session(&mut self, loaded: LoadedSession) {
         let id = loaded.summary.id.clone();
         let count = loaded.summary.message_count;
@@ -405,6 +466,7 @@ impl TuiState {
         self.cached_lines.clear();
         self.cached_count = 0;
         self.scroll_offset = 0;
+        self.selection = None;
 
         self.push_item(TranscriptItem::Notice(format!(
             "Resumed session {id} ({count} messages)"
@@ -585,6 +647,91 @@ impl TuiState {
         self.ephemeral_hint = Some((msg.into(), Instant::now()));
     }
 
+    fn total_transcript_lines(&self) -> usize {
+        self.cached_lines.len() + self.live_lines_snapshot.len()
+    }
+
+    fn transcript_line(&self, idx: usize) -> Option<&Line<'static>> {
+        if idx < self.cached_lines.len() {
+            self.cached_lines.get(idx)
+        } else {
+            self.live_lines_snapshot.get(idx - self.cached_lines.len())
+        }
+    }
+
+    fn screen_to_text_pos(&self, col: u16, row: u16) -> Option<TextPos> {
+        let area = self.last_text_area;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if col < area.x
+            || col >= area.x + area.width
+            || row < area.y
+            || row >= area.y + area.height
+        {
+            return None;
+        }
+        let total = self.total_transcript_lines();
+        if total == 0 {
+            return None;
+        }
+        let rel_y = (row - area.y) as usize;
+        let line = (self.scroll_offset + rel_y).min(total - 1);
+        let rel_x = (col - area.x) as usize;
+        Some(TextPos { line, col: rel_x })
+    }
+
+    fn drag_to_text_pos(&mut self, col: u16, row: u16, total_lines: usize) -> Option<TextPos> {
+        let area = self.last_text_area;
+        if area.width == 0 || area.height == 0 || total_lines == 0 {
+            return None;
+        }
+        if row < area.y {
+            self.scroll_up(1);
+            return Some(TextPos {
+                line: self.scroll_offset.min(total_lines - 1),
+                col: 0,
+            });
+        }
+        if row >= area.y + area.height {
+            self.scroll_down(1, total_lines);
+            let bottom = (self.scroll_offset + area.height as usize)
+                .saturating_sub(1)
+                .min(total_lines - 1);
+            return Some(TextPos {
+                line: bottom,
+                col: usize::MAX,
+            });
+        }
+        let rel_y = (row - area.y) as usize;
+        let line = (self.scroll_offset + rel_y).min(total_lines - 1);
+        let rel_x = if col < area.x {
+            0
+        } else if col >= area.x + area.width {
+            usize::MAX
+        } else {
+            (col - area.x) as usize
+        };
+        Some(TextPos { line, col: rel_x })
+    }
+
+    fn copy_text_with_hint(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match selection::copy_to_clipboard(text) {
+            Ok(()) => {
+                let line_count = text.lines().count().max(1);
+                let char_count = text.chars().count();
+                let unit = if line_count == 1 { "line" } else { "lines" };
+                self.set_hint(format!("Copied {line_count} {unit} ({char_count} chars) to clipboard"));
+            }
+            Err(e) => {
+                self.set_hint(format!("Copy failed: {e}"));
+            }
+        }
+    }
+
     fn start_turn(&mut self, user_input: String) {
         let (augmented, attached) = expand_at_file_mentions(&user_input);
         if !attached.is_empty() {
@@ -662,7 +809,8 @@ pub async fn run_tui(
         orig_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter().map_err(|e| format!("failed to enter TUI mode: {e}"))?;
+    let _guard = TerminalGuard::enter(!args.no_mouse)
+        .map_err(|e| format!("failed to enter TUI mode: {e}"))?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to initialize terminal: {e}"))?;
@@ -672,6 +820,7 @@ pub async fn run_tui(
 
     let initial_git = probe_git_status().await;
     let (git_tx, mut git_rx) = mpsc::unbounded_channel();
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
 
     let mut state = TuiState::new(
         &args,
@@ -684,6 +833,7 @@ pub async fn run_tui(
         initial_session,
         initial_git,
         git_tx,
+        probe_tx,
     );
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(90));
@@ -691,6 +841,19 @@ pub async fn run_tui(
     loop {
         while let Ok(gs) = git_rx.try_recv() {
             state.git_status = gs;
+        }
+        while let Ok(info) = probe_rx.try_recv() {
+            if let Some(ctx) = info.max_ctx {
+                state.apply_detected_max_ctx(ctx);
+            }
+            if let Some(TranscriptItem::Banner { info: b_info, .. }) = state.transcript.first_mut()
+            {
+                if info.reachable && !b_info.reachable {
+                    *b_info = info;
+                    state.cached_lines.clear();
+                    state.cached_count = 0;
+                }
+            }
         }
         let total_lines = draw_fullscreen(&mut terminal, &mut state)?;
         if state.should_quit {
@@ -768,6 +931,7 @@ pub async fn run_tui(
                     state.last_usage = None;
                     state.context_warned = false;
                     state.pending_auto_compact = false;
+                    state.selection = None;
                     if let Some(sess) = state.session.as_mut() {
                         let _ = sess.record_replace("compact", &state.messages);
                     }
@@ -807,11 +971,26 @@ pub async fn run_tui(
         .filter(|s| s.is_saved())
         .map(|s| s.id.clone());
 
+    let base_url_for_hint = state.client.base_url().to_string();
+    let explicit_max_ctx = if state.max_ctx_explicit {
+        Some(state.max_ctx)
+    } else {
+        None
+    };
+
     drop(terminal);
     drop(_guard);
 
     if let Some(id) = resume_id {
-        println!("Resume this session with:\n  kkama-agent --resume {id}");
+        let mut cmd = String::from("kkama-agent");
+        if base_url_for_hint != "http://127.0.0.1:8080/v1" {
+            cmd.push_str(&format!(" --url {base_url_for_hint}"));
+        }
+        if let Some(ctx) = explicit_max_ctx {
+            cmd.push_str(&format!(" --max-ctx {ctx}"));
+        }
+        cmd.push_str(&format!(" --resume {id}"));
+        println!("Resume this session with:\n  {cmd}");
     }
 
     Ok(())
@@ -885,6 +1064,7 @@ async fn finish_active_turn(state: &mut TuiState) {
                 let _ = sess.sync_new_messages(&state.messages);
             }
             state.trigger_git_refresh();
+            state.trigger_server_probe();
         }
         if !was_cancelled {
             if state.pending_auto_compact && state.auto_compact && state.messages.len() > 2 {
@@ -918,6 +1098,9 @@ fn handle_agent_event(state: &mut TuiState, ev: AgentEvent) {
             }
         }
         AgentEvent::StepUsage(usage) => {
+            if let Some(server_ctx) = usage.max_ctx {
+                state.apply_detected_max_ctx(server_ctx);
+            }
             if state.max_ctx > 0 && usage.total_tokens > 0 {
                 let pct = (usage.total_tokens * 100) / state.max_ctx;
                 if pct >= 85 && state.auto_compact {
@@ -1052,18 +1235,141 @@ async fn handle_term_event(state: &mut TuiState, ev: Event, total_lines: usize) 
             state.composer.insert_str(&pasted);
             state.refresh_composer_picker();
         }
-        Event::Mouse(mouse) => match mouse.kind {
-            MouseEventKind::ScrollUp => state.scroll_up(3),
-            MouseEventKind::ScrollDown => state.scroll_down(3, total_lines),
-            _ => {}
-        },
+        Event::Mouse(mouse) => handle_mouse_event(state, mouse, total_lines),
         Event::Key(key) => {
             if key.kind == KeyEventKind::Release {
                 return;
             }
             handle_key(state, key, total_lines).await;
         }
-        Event::Resize(_, _) => {}
+        Event::Resize(_, _) => {
+            state.selection = None;
+        }
+        _ => {}
+    }
+}
+
+fn handle_mouse_event(state: &mut TuiState, mouse: MouseEvent, total_lines: usize) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => state.scroll_up(3),
+        MouseEventKind::ScrollDown => state.scroll_down(3, total_lines),
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(pos) = state.screen_to_text_pos(mouse.column, mouse.row) {
+                let clicks = state.click_tracker.register(pos);
+                let sel = match clicks {
+                    2 => {
+                        if let Some((ws, we)) = state
+                            .transcript_line(pos.line)
+                            .and_then(|line| selection::word_bounds_at_col(line, pos.col))
+                        {
+                            TextSelection::start_word(pos.line, ws, we)
+                        } else {
+                            TextSelection::start_char(pos)
+                        }
+                    }
+                    3 => TextSelection::start_line(pos.line),
+                    _ => TextSelection::start_char(pos),
+                };
+                state.selection = Some(sel);
+            } else {
+                state.selection = None;
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let is_dragging = state.selection.as_ref().map(|s| s.dragging).unwrap_or(false);
+            if !is_dragging {
+                return;
+            }
+            let Some(new_pos) = state.drag_to_text_pos(mouse.column, mouse.row, total_lines) else {
+                return;
+            };
+            let mode = state
+                .selection
+                .as_ref()
+                .map(|s| s.mode)
+                .unwrap_or(SelectionMode::Char);
+            let word_bounds = if mode == SelectionMode::Word {
+                state
+                    .transcript_line(new_pos.line)
+                    .and_then(|line| selection::word_bounds_at_col(line, new_pos.col))
+            } else {
+                None
+            };
+            if let Some(sel) = state.selection.as_mut() {
+                match sel.mode {
+                    SelectionMode::Char => {
+                        if new_pos != sel.anchor {
+                            sel.has_dragged = true;
+                        }
+                        sel.focus = new_pos;
+                    }
+                    SelectionMode::Word => {
+                        if let Some((ws, we)) = word_bounds {
+                            if new_pos < sel.anchor {
+                                sel.focus = TextPos {
+                                    line: new_pos.line,
+                                    col: ws,
+                                };
+                            } else {
+                                sel.focus = TextPos {
+                                    line: new_pos.line,
+                                    col: we,
+                                };
+                            }
+                        } else {
+                            sel.focus = new_pos;
+                        }
+                    }
+                    SelectionMode::Line => {
+                        if new_pos.line < sel.anchor.line {
+                            sel.focus = TextPos {
+                                line: new_pos.line,
+                                col: 0,
+                            };
+                        } else {
+                            sel.focus = TextPos {
+                                line: new_pos.line,
+                                col: usize::MAX,
+                            };
+                        }
+                    }
+                }
+            }
+            if state.selection.as_ref().is_some_and(|s| s.has_dragged) && state.is_busy() {
+                state.follow_tail = false;
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(mut sel) = state.selection.take() else {
+                return;
+            };
+            if !sel.dragging {
+                state.selection = Some(sel);
+                return;
+            }
+            sel.dragging = false;
+            if sel.mode == SelectionMode::Char {
+                if let Some(end_pos) = state.screen_to_text_pos(mouse.column, mouse.row) {
+                    if end_pos != sel.anchor {
+                        sel.has_dragged = true;
+                        sel.focus = end_pos;
+                    }
+                }
+            }
+            if !sel.is_active_highlight() {
+                return;
+            }
+            let text = selection::extract_selected_text(
+                &sel,
+                &state.cached_lines,
+                &state.live_lines_snapshot,
+            );
+            if text.is_empty() {
+                return;
+            }
+            state.copy_text_with_hint(&text);
+            state.selection = Some(sel);
+        }
         _ => {}
     }
 }
@@ -1274,6 +1580,8 @@ async fn handle_key(state: &mut TuiState, key: KeyEvent, total_lines: usize) {
         } else if let Some(compact) = state.active_compact.as_ref() {
             compact.cancel.cancel();
             state.set_hint("Cancelling compaction...");
+        } else if state.selection.is_some() {
+            state.selection = None;
         } else if !state.follow_tail {
             state.jump_to_bottom();
         }
@@ -1420,6 +1728,7 @@ async fn handle_key(state: &mut TuiState, key: KeyEvent, total_lines: usize) {
     }
 
     if composer_changed {
+        state.selection = None;
         state.refresh_composer_picker();
     }
 }
@@ -1506,6 +1815,51 @@ async fn handle_slash_command(state: &mut TuiState, input: &str) {
         "/exit" | "/quit" => {
             state.should_quit = true;
         }
+        "/mouse" => {
+            state.mouse_capture = !state.mouse_capture;
+            state.selection = None;
+            let res = if state.mouse_capture {
+                execute!(io::stdout(), EnableMouseCapture)
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)
+            };
+            match res {
+                Ok(()) => {
+                    let msg = if state.mouse_capture {
+                        "Mouse capture enabled (wheel scroll + built-in drag select/copy)."
+                    } else {
+                        "Mouse capture disabled (native terminal text selection active; use PageUp/PageDown to scroll)."
+                    };
+                    state.push_item(TranscriptItem::Notice(msg.into()));
+                }
+                Err(e) => {
+                    state.push_item(TranscriptItem::Error(format!(
+                        "Failed to toggle mouse capture: {e}"
+                    )));
+                }
+            }
+        }
+        "/copy" => {
+            let last_assistant = state.messages.iter().rev().find_map(|m| {
+                if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                    m.get("content")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+            match last_assistant {
+                Some(text) => state.copy_text_with_hint(&text),
+                None => {
+                    state.push_item(TranscriptItem::Notice(
+                        "No assistant response to copy yet.".into(),
+                    ));
+                }
+            }
+        }
         "/clear" => {
             state.messages.truncate(1);
             state.last_usage = None;
@@ -1517,6 +1871,7 @@ async fn handle_slash_command(state: &mut TuiState, input: &str) {
             state.cached_lines.clear();
             state.cached_count = 0;
             state.scroll_offset = 0;
+            state.selection = None;
             state.push_item(TranscriptItem::Notice("Conversation cleared.".into()));
         }
         "/compact" => {
@@ -1670,6 +2025,8 @@ Commands:
   /resume [id]                Pick or resume a saved workspace session
   /diff [path]                Show colored git diff of workspace changes
   /undo [last]                Revert recent agent file edits via checkpoints
+  /copy                       Copy last assistant response to clipboard
+  /mouse                      Toggle mouse capture (off = native terminal select)
   /clear                      Reset conversation history
   /stats                      Show token, cache, and speed stats
   /exit                       Quit kkama-agent
@@ -1684,6 +2041,7 @@ Composer & Shortcuts:
   Alt+↑                       Pull last queued prompt back into editor
   Shift+Tab                   Cycle permission mode
   PageUp / PageDown / Wheel   Scroll conversation history
+  Mouse Drag / 2x / 3x Click  Select text & auto-copy to clipboard
   Esc / Ctrl+C                Cancel active generation or command";
             state.push_item(TranscriptItem::Assistant(help.to_string()));
         }
@@ -1747,6 +2105,7 @@ fn draw_fullscreen(
             let chat_w = text_area.width.max(20) as usize;
             let chat_h = text_area.height as usize;
             state.last_chat_height = chat_h;
+            state.last_text_area = text_area;
 
             state.ensure_cache(chat_w);
 
@@ -1777,8 +2136,9 @@ fn draw_fullscreen(
                     ));
                 }
             }
+            state.live_lines_snapshot = live_lines;
 
-            let total_lines = state.cached_lines.len() + live_lines.len();
+            let total_lines = state.cached_lines.len() + state.live_lines_snapshot.len();
             total_lines_out = total_lines;
             let max_scroll = total_lines.saturating_sub(chat_h);
             if state.follow_tail {
@@ -1792,10 +2152,15 @@ fn draw_fullscreen(
             let mut visible: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(start));
             let cached_len = state.cached_lines.len();
             for idx in start..end {
-                if idx < cached_len {
-                    visible.push(state.cached_lines[idx].clone());
+                let raw_line = if idx < cached_len {
+                    &state.cached_lines[idx]
                 } else {
-                    visible.push(live_lines[idx - cached_len].clone());
+                    &state.live_lines_snapshot[idx - cached_len]
+                };
+                if let Some((cs, ce)) = state.selection.as_ref().and_then(|s| s.line_col_range(idx)) {
+                    visible.push(selection::highlight_line(raw_line, cs, ce));
+                } else {
+                    visible.push(raw_line.clone());
                 }
             }
 

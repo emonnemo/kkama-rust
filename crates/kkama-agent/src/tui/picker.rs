@@ -60,6 +60,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Revert recent agent file edits via checkpoints",
     },
     SlashCommand {
+        name: "/copy",
+        args_hint: "",
+        description: "Copy last assistant response to clipboard",
+    },
+    SlashCommand {
+        name: "/mouse",
+        args_hint: "",
+        description: "Toggle TUI mouse capture (off = native terminal selection)",
+    },
+    SlashCommand {
         name: "/clear",
         args_hint: "",
         description: "Clear conversation history",

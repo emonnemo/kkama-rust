@@ -30,13 +30,6 @@ async fn run() -> Result<(), String> {
     let client = LlmClient::new(args.base_url.clone(), args.api_key.clone())?;
     let server_info = client.probe_server().await;
 
-    let model = args
-        .model
-        .clone()
-        .or_else(|| server_info.model.clone())
-        .unwrap_or_else(|| "Ternary-Bonsai-8B".to_string());
-    let max_ctx = args.max_ctx.or(server_info.max_ctx).unwrap_or(8192);
-
     let instructions = context::load_project_instructions();
     let system_prompt = context::build_system_prompt(instructions.as_ref());
 
@@ -47,6 +40,23 @@ async fn run() -> Result<(), String> {
     } else {
         None
     };
+
+    let model = args
+        .model
+        .clone()
+        .or_else(|| server_info.model.clone())
+        .or_else(|| {
+            initial_session
+                .as_ref()
+                .map(|s| s.summary.model.clone())
+                .filter(|m| !m.is_empty())
+        })
+        .unwrap_or_else(|| "Ternary-Bonsai-8B".to_string());
+    let max_ctx = args
+        .max_ctx
+        .or(server_info.max_ctx)
+        .or_else(|| initial_session.as_ref().and_then(|s| s.summary.max_ctx))
+        .unwrap_or(8192);
 
     if let Some(prompt) = args.prompt.clone() {
         return run_noninteractive(&args, client, model, system_prompt, initial_session, prompt)

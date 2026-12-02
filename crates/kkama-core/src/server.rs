@@ -157,6 +157,7 @@ struct Usage {
 #[derive(Serialize)]
 struct Timings {
     cached_tokens: usize,
+    max_ctx: usize,
     prompt_ms: f64,
     prompt_per_second: f64,
     predicted_ms: f64,
@@ -1040,6 +1041,7 @@ fn handle_chat_completions<E: InferenceEngine>(
                 }),
                 timings: Some(Timings {
                     cached_tokens: common,
+                    max_ctx: scfg.max_ctx,
                     prompt_ms: prefill_ms,
                     prompt_per_second: pp_tps,
                     predicted_ms: decode_ms,
@@ -1099,6 +1101,7 @@ fn handle_chat_completions<E: InferenceEngine>(
             },
             timings: Timings {
                 cached_tokens: common,
+                max_ctx: scfg.max_ctx,
                 prompt_ms: prefill_ms,
                 prompt_per_second: pp_tps,
                 predicted_ms: decode_ms,

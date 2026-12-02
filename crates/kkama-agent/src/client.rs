@@ -20,6 +20,7 @@ pub struct UsageStats {
     pub completion_tokens: usize,
     pub total_tokens: usize,
     pub cached_tokens: Option<usize>,
+    pub max_ctx: Option<usize>,
     pub prompt_tps: Option<f64>,
     pub decode_tps: Option<f64>,
 }
@@ -131,7 +132,31 @@ impl LlmClient {
             }
         }
 
-        // 2. Fallback to /v1/models for model name if /health didn't report one
+        // 2. Fallback to /props for n_ctx (llama-server exposes context size here)
+        if info.max_ctx.is_none() {
+            let props_url = format!("{}/props", self.server_root());
+            if let Ok(resp) = self
+                .http
+                .get(&props_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    info.reachable = true;
+                    if let Ok(v) = resp.json::<Value>().await {
+                        info.max_ctx = v
+                            .get("default_generation_settings")
+                            .and_then(|g| g.get("n_ctx"))
+                            .or_else(|| v.get("n_ctx"))
+                            .and_then(|x| x.as_u64())
+                            .map(|n| n as usize);
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback to /v1/models for model name if /health didn't report one
         if info.model.is_none() {
             if let Ok(models) = self.list_models().await {
                 info.reachable = true;
@@ -467,6 +492,11 @@ fn parse_usage_timings(v: &Value) -> Option<UsageStats> {
                 .map(|n| n as usize)
         });
 
+    let max_ctx = timings_obj
+        .and_then(|t| t.get("max_ctx"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize);
+
     let prompt_tps = timings_obj
         .and_then(|t| t.get("prompt_per_second"))
         .and_then(|x| x.as_f64());
@@ -479,6 +509,7 @@ fn parse_usage_timings(v: &Value) -> Option<UsageStats> {
         completion_tokens,
         total_tokens,
         cached_tokens,
+        max_ctx,
         prompt_tps,
         decode_tps,
     })
