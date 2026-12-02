@@ -1,0 +1,8 @@
+/target
+/models
+/tools
+/django-test
+*.gguf
+*.sqlite3
+__pycache__/
+.DS_Store
