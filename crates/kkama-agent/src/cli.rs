@@ -32,7 +32,7 @@ pub struct AgentArgs {
     pub temp: f32,
 
     /// Maximum tokens to generate per LLM step
-    #[arg(short = 'n', long = "max-tokens", default_value_t = 1024)]
+    #[arg(short = 'n', long = "max-tokens", default_value_t = 8192)]
     pub max_tokens: usize,
 
     /// Context window size (auto-detected from kkama-rust /health if omitted)
