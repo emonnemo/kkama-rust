@@ -3284,79 +3284,133 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             }
         }
 
-        let prompt = "<|im_start|>user\nRead src/ui/SetupWizard.tsx<|im_end|>\n\
-                      <|im_start|>assistant\n<tool_call>\n<function=read_file>\n\
-                      <parameter=path>\nsrc/ui/SetupWizard.tsx";
-        let tokens = tok.encode(prompt);
-        let vocab = self.cfg.vocab_size;
-        let n = tokens.len().min(20);
-        if n < 8 {
-            return Err(format!("self-test prompt encoded to only {n} tokens"));
+        let _ = (max_vec_diff as fn(&[f32], &[f32]) -> f32, print_layer_diff as fn(&str, &Qwen35MoEConfig, &[(Vec<f32>, Vec<f32>, Vec<u32>)], &[(Vec<f32>, Vec<f32>, Vec<u32>)], f32));
+
+        // Build a ~300-token realistic code/tool prompt to exercise:
+        // - B = 128 prefill chunks (large-batch CPU MoE + GPU indexed scatter with m > 8)
+        // - seq_len > 64 (FlashDecoding Split-KV n_splits = 5)
+        // - save_checkpoint / restore_checkpoint
+        let mut long_prompt = String::from(
+            "<|im_start|>system\nYou are a coding assistant.<|im_end|>\n\
+             <|im_start|>user\nInspect the project files and plan random jigsaw cuts.\n",
+        );
+        for idx in 0..18 {
+            long_prompt.push_str(&format!(
+                "file_{idx}: src/engine/jigsawCut.ts src/ui/SetupWizard.tsx src/store/usePuzzleStore.ts\n"
+            ));
         }
+        long_prompt.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let tokens = tok.encode(&long_prompt);
+        let n = tokens.len().min(300);
+        println!("=== kkama-cuda Long-Seq & Checkpoint Self-Test ({n} tokens, device={}) ===", self.device_name);
 
-        println!("=== kkama-cuda Self-Test ({} tokens, device={}) ===", n, self.device_name);
-
-        // --- Test A: Determinism & VerifyAllLogits with HotExpertCache BYPASSED (100% CPU MoE) ---
+        // 1. Ground truth: single-token forward_step (Cache OFF) across all `n` tokens (exercises n_splits = 5!)
         self.bypass_expert_cache = true;
-        println!("\n[Test A] HotCache OFF (100% CPU MoE) — Determinism + Verify + Rollback:");
-        let rsplit = n - 2;
         self.reset_state();
-        let mut off_pass1 = Vec::new();
-        let mut off_pos18_logits = Vec::new();
-        let mut off_pos18_tr = Vec::new();
-        let mut off_pos19_tr = Vec::new();
+        let mut ref_logits = Vec::new();
         for i in 0..n {
-            if i == rsplit || i == rsplit + 1 {
-                self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            }
-            let want = i == rsplit || i + 1 == n;
-            let l = self.forward_step(tokens[i], i, want);
-            if i == rsplit {
-                off_pos18_logits = l.to_vec();
-                off_pos18_tr = self.layer_trace.take().unwrap_or_default();
-            } else if i + 1 == n {
-                off_pass1 = l.to_vec();
-                off_pos19_tr = self.layer_trace.take().unwrap_or_default();
+            let l = self.forward_step(tokens[i], i, i + 1 == n);
+            if i + 1 == n {
+                ref_logits = l.to_vec();
             }
         }
 
-        if self.spec_k >= 1 {
-            self.reset_state();
-            for i in 0..rsplit {
-                let _ = self.forward_step(tokens[i], i, false);
-            }
-            let mut bogus = vec![tokens[rsplit]];
-            for k in 0..self.spec_k.min(4) {
-                bogus.push(((100 + k * 73) as u32) % (vocab as u32));
-            }
-            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            self.prefill_chunk_inner(&bogus, rsplit, BatchMode::VerifyAllLogits)?;
-            let v0_tr = self.layer_trace.take().unwrap_or_default();
-            let v0_logits = self.h_logits_verify.as_slice()[0..vocab].to_vec();
-            compare_logits("CacheOFF forward(18) vs VerifyAllLogits[0](18)", &off_pos18_logits, &v0_logits, tok);
-            print_layer_diff("forward(18) vs VerifyAllLogits[0](18)", &self.cfg, &off_pos18_tr, &v0_tr, 0.0005);
+        // 2. B=128 batched prefill (Cache OFF -> tests large-batch cpu_moe::run_experts_buckets & full_attn_prefill_q8)
+        self.reset_state();
+        self.run_prefill(&tokens[..n], 0, true);
+        let pf_off = self.h_logits.as_slice().to_vec();
+        compare_logits(&format!("forward({n}) vs B=128 prefill CacheOFF"), &ref_logits, &pf_off, tok);
 
-            self.rollback_gdn_to(0)?;
-            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            let rb_last = self.forward_step(tokens[rsplit + 1], rsplit + 1, true).to_vec();
-            let rb_tr = self.layer_trace.take().unwrap_or_default();
-            compare_logits("CacheOFF forward(19) vs rollback(0)(19)", &off_pass1, &rb_last, tok);
-            print_layer_diff("forward(19) vs rollback(0)(19)", &self.cfg, &off_pos19_tr, &rb_tr, 0.0005);
-
-            // Also compare PrefillLastLogits(B=2, tokens[18..20]) vs forward(18..20)
-            self.reset_state();
-            for i in 0..rsplit {
-                let _ = self.forward_step(tokens[i], i, false);
-            }
-            self.layer_trace = Some(Vec::with_capacity(self.cfg.n_layers));
-            self.prefill_chunk_inner(&tokens[rsplit..n], rsplit, BatchMode::PrefillLastLogits)?;
-            let pf_tr = self.layer_trace.take().unwrap_or_default();
-            let pf_last = self.h_logits.as_slice().to_vec();
-            compare_logits("CacheOFF forward(19) vs Prefill(B=2)(19)", &off_pass1, &pf_last, tok);
-            print_layer_diff("forward(18) vs Prefill(B=2)[0](18)", &self.cfg, &off_pos18_tr, &pf_tr, 0.0005);
-        }
-
+        // 3. B=128 batched prefill (Cache ON: pass 1 warms cache, pass 2 exercises GPU indexed m > 8!)
         self.bypass_expert_cache = false;
+        self.reset_state();
+        self.run_prefill(&tokens[..n], 0, true);
+        let pf_on_cold = self.h_logits.as_slice().to_vec();
+        compare_logits(&format!("forward({n}) vs B=128 prefill CacheON (cold)"), &ref_logits, &pf_on_cold, tok);
+
+        self.reset_state();
+        self.run_prefill(&tokens[..n], 0, true);
+        let pf_on_warm = self.h_logits.as_slice().to_vec();
+        compare_logits(&format!("forward({n}) vs B=128 prefill CacheON (warm)"), &ref_logits, &pf_on_warm, tok);
+
+        // 4. Checkpoint save/restore parity (exact RecurrentPrefixCache flow from server.rs!)
+        let ckpt_pos = n - 90;
+        self.reset_state();
+        self.run_prefill(&tokens[..ckpt_pos], 0, false);
+        let mut ckpt = RecurrentCheckpoint {
+            tokens: Vec::new(),
+            conv_bytes: Vec::new(),
+            ssm_bytes: Vec::new(),
+            mtp_pending_h: Vec::new(),
+        };
+        self.save_checkpoint_into(&tokens[..ckpt_pos], &mut ckpt);
+        // Dirty live state past ckpt_pos (like Turn 1 generating tokens)
+        let dirty: Vec<u32> = (0..40).map(|k| ((500 + k * 97) as u32) % (self.cfg.vocab_size as u32)).collect();
+        self.run_prefill(&dirty, ckpt_pos, false);
+        // Restore checkpoint and prefill remaining 90 tokens (like Turn 2!)
+        self.restore_checkpoint(&ckpt);
+        self.run_prefill(&tokens[ckpt_pos..n], ckpt_pos, true);
+        let ckpt_logits = self.h_logits.as_slice().to_vec();
+        compare_logits(&format!("B=128 warm vs restore_checkpoint({ckpt_pos})+{n}"), &pf_on_warm, &ckpt_logits, tok);
+
+        // 5. Realistic Turn-2 XML tool-call generation check (greedy vs repeat_penalty=1.05 vs --think)
+        println!("\n[Turn-2 Tool-Call Generation Check]:");
+        let tool_schema = r#"{"type":"function","function":{"name":"list_files","description":"List files","parameters":{"type":"object","properties":{"path":{"type":"string"},"max_depth":{"type":"integer"}},"required":["path"]}}}"#.to_string();
+        let tc1 = [kkama_core::tokenizer::ToolCallRef {
+            name: "list_files",
+            arguments: r#"{"path":"."}"#,
+        }];
+        let tool_resp = ".dockerignore\n.env.example\npackage.json\nREADME.md\nsrc/\nsrc/engine/\nsrc/store/\nsrc/types/\nsrc/ui/\nserver/\n";
+        let turns = [
+            kkama_core::tokenizer::ChatTurn {
+                role: "system",
+                content: "You are a helpful coding assistant. Inspect files before planning.",
+                tool_calls: &[],
+            },
+            kkama_core::tokenizer::ChatTurn {
+                role: "user",
+                content: "I want to add an option to customize puzzle cuts to be more random. Please plan in detail first.",
+                tool_calls: &[],
+            },
+            kkama_core::tokenizer::ChatTurn {
+                role: "assistant",
+                content: "I'll help you plan this feature. Let me first explore the codebase.",
+                tool_calls: &tc1,
+            },
+            kkama_core::tokenizer::ChatTurn {
+                role: "tool",
+                content: tool_resp,
+                tool_calls: &[],
+            },
+        ];
+
+        for (label, thinking, temp, rep_pen) in [
+            ("non-think greedy (temp=0, rep=1.0)", false, 0.0f32, 1.0f32),
+            ("non-think agent  (temp=0.2, rep=1.05)", false, 0.2f32, 1.05f32),
+            ("think     greedy (temp=0, rep=1.0)", true, 0.0f32, 1.0f32),
+        ] {
+            let formatted = tok.format_chat_messages_for_model(&turns, &[tool_schema.clone()], thinking);
+            let ptoks = tok.encode(&formatted);
+            self.reset_state();
+            self.run_prefill(&ptoks, 0, true);
+            let mut sampler = Sampler::new(temp, 20, 0.95, rep_pen, 64, 42);
+            let mut hist = ptoks.clone();
+            let mut gen = Vec::new();
+            let mut cur = sampler.sample_with_history(self.h_logits.as_slice(), &hist);
+            let mut pos = ptoks.len();
+            for _ in 0..48 {
+                if tok.is_eos(cur) {
+                    break;
+                }
+                gen.push(cur);
+                hist.push(cur);
+                let l = self.forward_step(cur, pos, true);
+                pos += 1;
+                cur = sampler.sample_with_history(l, &hist);
+            }
+            println!("  [{label}] ({} prompt tok, {} gen tok):\n    {:?}", ptoks.len(), gen.len(), tok.decode(&gen));
+        }
+
         println!(
             "\nHotCache stats: hit_rate={:.1}% ({}/{})",
             self.cache_hit_rate_pct(),
