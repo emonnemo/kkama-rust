@@ -3395,20 +3395,20 @@ impl<'a> Qwen35MoECudaEngine<'a> {
             self.run_prefill(&ptoks, 0, true);
             let mut sampler = Sampler::new(temp, 20, 0.95, rep_pen, 64, 42);
             let mut hist = ptoks.clone();
-            let mut gen = Vec::new();
+            let mut gen_toks = Vec::new();
             let mut cur = sampler.sample_with_history(self.h_logits.as_slice(), &hist);
             let mut pos = ptoks.len();
             for _ in 0..48 {
                 if tok.is_eos(cur) {
                     break;
                 }
-                gen.push(cur);
+                gen_toks.push(cur);
                 hist.push(cur);
                 let l = self.forward_step(cur, pos, true);
                 pos += 1;
                 cur = sampler.sample_with_history(l, &hist);
             }
-            println!("  [{label}] ({} prompt tok, {} gen tok):\n    {:?}", ptoks.len(), gen.len(), tok.decode(&gen));
+            println!("  [{label}] ({} prompt tok, {} gen tok):\n    {:?}", ptoks.len(), gen_toks.len(), tok.decode(&gen_toks));
         }
 
         println!(
