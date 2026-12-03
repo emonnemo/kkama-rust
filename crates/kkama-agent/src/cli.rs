@@ -28,7 +28,7 @@ pub struct AgentArgs {
     pub prompt: Option<String>,
 
     /// Sampling temperature
-    #[arg(long = "temp", default_value_t = 0.2)]
+    #[arg(long = "temp", default_value_t = 0.6)]
     pub temp: f32,
 
     /// Maximum tokens to generate per LLM step
@@ -40,11 +40,11 @@ pub struct AgentArgs {
     pub max_ctx: Option<usize>,
 
     /// Repetition penalty (sent to local servers)
-    #[arg(long = "repeat-penalty", default_value_t = 1.05)]
+    #[arg(long = "repeat-penalty", default_value_t = 1.0)]
     pub repeat_penalty: f32,
 
     /// Maximum tool-calling steps per user turn
-    #[arg(long = "max-steps", default_value_t = 12)]
+    #[arg(long = "max-steps", default_value_t = 32)]
     pub max_steps: usize,
 
     /// Enable <think> reasoning mode on local servers
