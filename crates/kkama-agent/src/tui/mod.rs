@@ -10,6 +10,7 @@ use crate::agent::{
 };
 use crate::cli::AgentArgs;
 use crate::client::{LlmClient, LlmError, RequestParams, ServerInfo, UsageStats};
+use crate::clipboard::{ImageAttachment, build_multimodal_content, read_clipboard_image};
 use crate::context::{
     CompactResult, ProjectInstructions, compact_conversation, estimate_messages_tokens,
 };
@@ -194,6 +195,10 @@ struct ActiveShell {
     handle: JoinHandle<Result<String, String>>,
 }
 
+struct PendingClipboardRead {
+    handle: JoinHandle<Result<Option<ImageAttachment>, String>>,
+}
+
 pub struct TuiState {
     client: LlmClient,
     model: String,
@@ -245,6 +250,8 @@ pub struct TuiState {
     last_ctrl_c: Option<Instant>,
     ephemeral_hint: Option<(String, Instant)>,
     should_quit: bool,
+    pending_images: Vec<ImageAttachment>,
+    clipboard_read: Option<PendingClipboardRead>,
 }
 
 impl TuiState {
@@ -355,6 +362,8 @@ impl TuiState {
             last_ctrl_c: None,
             ephemeral_hint: None,
             should_quit: false,
+            pending_images: Vec::new(),
+            clipboard_read: None,
         };
         if let Some(loaded) = initial_session {
             state.restore_loaded_session(loaded);
@@ -401,8 +410,17 @@ impl TuiState {
                 self.start_shell_escape(trimmed.to_string());
             }
         } else {
+            let images = std::mem::take(&mut self.pending_images);
             self.push_item(TranscriptItem::User(input.clone()));
-            self.start_turn(input);
+            if !images.is_empty() {
+                let labels = images
+                    .iter()
+                    .map(|i| i.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.push_item(TranscriptItem::Notice(format!("Attached {labels}")));
+            }
+            self.start_turn(input, images);
         }
     }
 
@@ -476,13 +494,38 @@ impl TuiState {
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match role {
                 "user" => {
-                    // Strip verbose attached_files block from transcript display
-                    let display = content
-                        .split("\n\n<attached_files>\n")
-                        .next()
-                        .unwrap_or(content);
+                    // Handle multimodal content (array with text + image_url parts)
+                    let display = if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+                        let mut parts = Vec::new();
+                        let mut img_count = 0;
+                        for part in arr {
+                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                                parts.push(t.to_string());
+                            } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                                img_count += 1;
+                            }
+                        }
+                        let text = parts.join(" ");
+                        if img_count > 0 {
+                            let label = if img_count == 1 { "1 image" } else { &format!("{img_count} images") };
+                            if text.trim().is_empty() {
+                                format!("[📎 {label}]")
+                            } else {
+                                format!("{text}\n[📎 {label} attached]")
+                            }
+                        } else {
+                            text
+                        }
+                    } else {
+                        // Strip verbose attached_files block from transcript display
+                        content
+                            .split("\n\n<attached_files>\n")
+                            .next()
+                            .unwrap_or(content)
+                            .to_string()
+                    };
                     if !display.trim().is_empty() {
-                        self.push_item(TranscriptItem::User(display.to_string()));
+                        self.push_item(TranscriptItem::User(display));
                     }
                 }
                 "assistant" => {
@@ -732,7 +775,7 @@ impl TuiState {
         }
     }
 
-    fn start_turn(&mut self, user_input: String) {
+    fn start_turn(&mut self, user_input: String, images: Vec<ImageAttachment>) {
         let (augmented, attached) = expand_at_file_mentions(&user_input);
         if !attached.is_empty() {
             let list = attached
@@ -743,8 +786,8 @@ impl TuiState {
             self.push_item(TranscriptItem::Notice(format!("Attached {list}")));
         }
 
-        self.messages
-            .push(json!({ "role": "user", "content": augmented }));
+        let content = build_multimodal_content(&augmented, &images);
+        self.messages.push(json!({ "role": "user", "content": content }));
         self.jump_to_bottom();
 
         let config = AgentConfig {
@@ -865,6 +908,7 @@ pub async fn run_tui(
         let mut shell_line: Option<Option<String>> = None;
         let mut shell_done: Option<Result<Result<String, String>, tokio::task::JoinError>> = None;
         let mut term_event: Option<Result<Event, io::Error>> = None;
+        let mut clipboard_done: Option<Result<Result<Option<ImageAttachment>, String>, tokio::task::JoinError>> = None;
         let mut ticked = false;
 
         if let Some(active) = state.active.as_mut() {
@@ -883,6 +927,12 @@ pub async fn run_tui(
             tokio::select! {
                 line = shell.line_rx.recv() => { shell_line = Some(line); }
                 res = &mut shell.handle => { shell_done = Some(res); }
+                ev = events.next() => { term_event = ev; }
+                _ = tick.tick() => { ticked = true; }
+            }
+        } else if let Some(clip) = state.clipboard_read.as_mut() {
+            tokio::select! {
+                res = &mut clip.handle => { clipboard_done = Some(res); }
                 ev = events.next() => { term_event = ev; }
                 _ = tick.tick() => { ticked = true; }
             }
@@ -952,6 +1002,26 @@ pub async fn run_tui(
                 }
                 Err(e) => {
                     state.push_item(TranscriptItem::Error(format!("Compaction task error: {e}")));
+                }
+            }
+        }
+
+        if let Some(res) = clipboard_done {
+            state.clipboard_read = None;
+            match res {
+                Ok(Ok(Some(img))) => {
+                    let count = state.pending_images.len() + 1;
+                    state.pending_images.push(img);
+                    state.set_hint(format!("{count} image(s) attached — Ctrl+V to add more, Enter to send"));
+                }
+                Ok(Ok(None)) => {
+                    state.set_hint("No image in clipboard");
+                }
+                Ok(Err(e)) => {
+                    state.set_hint(format!("Clipboard error: {e}"));
+                }
+                Err(e) => {
+                    state.set_hint(format!("Clipboard task error: {e}"));
                 }
             }
         }
@@ -1629,6 +1699,18 @@ async fn handle_key(state: &mut TuiState, key: KeyEvent, total_lines: usize) {
         }
     }
 
+    // Ctrl+V: paste image from clipboard
+    if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if state.clipboard_read.is_some() {
+            state.set_hint("Already reading clipboard...");
+        } else {
+            state.set_hint("Reading clipboard...");
+            let handle = tokio::task::spawn_blocking(read_clipboard_image);
+            state.clipboard_read = Some(PendingClipboardRead { handle });
+        }
+        return;
+    }
+
     // 5. Composer editing keys
     let mut composer_changed = false;
     match key.code {
@@ -1647,6 +1729,8 @@ async fn handle_key(state: &mut TuiState, key: KeyEvent, total_lines: usize) {
                     if input.starts_with('/') {
                         state.composer.set_text(input);
                         state.set_hint("Wait or press Esc before running slash commands");
+                    } else if !state.pending_images.is_empty() {
+                        state.set_hint("Cannot queue images while busy — wait or clear attachments");
                     } else {
                         state.queued_prompts.push_back(input);
                         state.set_hint(format!(
@@ -1674,6 +1758,12 @@ async fn handle_key(state: &mut TuiState, key: KeyEvent, total_lines: usize) {
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.composer.clear();
+            if !state.pending_images.is_empty() {
+                state.pending_images.clear();
+                state.set_hint("Cleared input and attachments");
+            } else {
+                state.set_hint("Cleared input");
+            }
             composer_changed = true;
         }
         KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2221,6 +2311,14 @@ fn draw_fullscreen(
                     " Shell mode (!cmd) ",
                     Style::default()
                         .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if !state.pending_images.is_empty() {
+                let count = state.pending_images.len();
+                block = block.title(Span::styled(
+                    format!(" 📎 {count} image(s) attached "),
+                    Style::default()
+                        .fg(Color::Magenta)
                         .add_modifier(Modifier::BOLD),
                 ));
             }

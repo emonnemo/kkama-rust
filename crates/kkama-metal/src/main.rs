@@ -32,6 +32,7 @@ enum Backend {
 
 struct Args {
     model: String,
+    model_name: Option<String>,
     prompt: String,
     system: Option<String>,
     max_tokens: usize,
@@ -56,6 +57,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         model: DEFAULT_MODEL_PATH.to_string(),
+        model_name: None,
         prompt: "Explain what a ternary neural network is in two concise sentences.".to_string(),
         system: None,
         max_tokens: 256,
@@ -85,6 +87,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-m" | "--model" => args.model = it.next().expect("missing --model value"),
+            "--name" => args.model_name = Some(it.next().expect("missing --name value")),
             "-p" | "--prompt" => args.prompt = it.next().expect("missing --prompt value"),
             "-s" | "--system" => args.system = Some(it.next().expect("missing --system value")),
             "-n" | "--max-tokens" => {
@@ -135,6 +138,8 @@ fn parse_args() -> Args {
                        -p, --prompt TEXT        Single-turn user prompt\n\
                            --chat               Interactive multi-turn chat REPL (reuses KV cache)\n\
                            --serve              Run OpenAI-compatible HTTP server (/v1/chat/completions)\n\
+                               --name <NAME>          Friendly model name advertised by --serve\n\
+                                                     (default: GGUF general.name)\n\
                            --host ADDR          Server bind host (default: 127.0.0.1)\n\
                            --port PORT          Server bind port (default: 8080)\n\
                        -s, --system TEXT        Optional system prompt\n\
@@ -210,6 +215,10 @@ fn main() -> Result<(), String> {
                 default_repeat_penalty: args.repeat_penalty,
                 default_thinking: args.thinking,
                 mtp_draft_k: 0,
+                model_name: args
+                    .model_name
+                    .clone()
+                    .or_else(|| gguf.meta_str("general.name").ok().map(str::to_string)),
             };
             let t_init = Instant::now();
             let engine = MetalEngine::new(&gguf, cfg, scfg.max_ctx)?;
@@ -558,6 +567,10 @@ fn run_qwen35(
                 default_repeat_penalty: args.repeat_penalty,
                 default_thinking: args.thinking,
                 mtp_draft_k: args.mtp_draft_k,
+                model_name: args
+                    .model_name
+                    .clone()
+                    .or_else(|| gguf.meta_str("general.name").ok().map(str::to_string)),
             };
             let t_init = Instant::now();
             let engine = Qwen35MetalEngine::new(gguf, cfg, scfg.max_ctx, scfg.mtp_draft_k)?;

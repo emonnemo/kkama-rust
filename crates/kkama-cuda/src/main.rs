@@ -19,6 +19,7 @@ use std::time::Instant;
 
 struct Args {
     model: String,
+    model_name: Option<String>,
     prompt: String,
     system: Option<String>,
     max_tokens: usize,
@@ -47,6 +48,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         model: String::new(),
+        model_name: None,
         prompt: "What is 2+2?".to_string(),
         system: None,
         max_tokens: 256,
@@ -79,6 +81,10 @@ fn parse_args() -> Args {
             "-m" | "--model" => {
                 i += 1;
                 args.model = argv[i].clone();
+            }
+            "--name" => {
+                i += 1;
+                args.model_name = Some(argv[i].clone());
             }
             "-p" | "--prompt" => {
                 i += 1;
@@ -167,8 +173,10 @@ fn parse_args() -> Args {
                            --serve                  Start OpenAI-compatible HTTP/SSE server\n\
                            --host <IP>              Server bind address (default: 127.0.0.1)\n\
                            --port <PORT>            Server port (default: 8080)\n\
-                           --chat                   Interactive terminal chat\n\
-                           --cpu                    Force pure-CPU reference backend\n\
+                    --chat                   Interactive terminal chat\n\
+                            --name <NAME>          Friendly model name advertised by --serve\n\
+                                                  (default: GGUF general.name)\n\
+                        --cpu                    Force pure-CPU reference backend\n\
                        -p, --prompt <TEXT>          Single-shot prompt\n\
                        -s, --system <TEXT>          System prompt\n\
                        -n, --max-tokens <N>         Max generated tokens (default: 256)\n\
@@ -356,6 +364,12 @@ fn dispatch_engine<E: InferenceEngine>(
             default_repeat_penalty: args.repeat_penalty,
             default_thinking: args.thinking,
             mtp_draft_k: engine.mtp_draft_k(),
+            model_name: args.model_name.clone().or_else(|| {
+                engine
+                    .model_id()
+                    .strip_prefix("../")
+                    .map(str::to_string)
+            }),
         };
         return serve(RefEngine(engine), tok, scfg, t_init);
     }

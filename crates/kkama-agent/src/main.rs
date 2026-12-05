@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod client;
+mod clipboard;
 mod context;
 mod git;
 mod session;

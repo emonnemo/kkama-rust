@@ -214,6 +214,9 @@ pub struct ServerConfig {
     pub default_repeat_penalty: f32,
     pub default_thinking: bool,
     pub mtp_draft_k: usize,
+    /// Human-friendly model name advertised via `/health` and `/v1/models`.
+    /// Falls back to `InferenceEngine::model_id()` when empty.
+    pub model_name: Option<String>,
 }
 
 pub fn serve<E: InferenceEngine>(
@@ -289,9 +292,14 @@ fn serve_loop<E: InferenceEngine>(
     } else {
         String::new()
     };
+    let model_id = scfg
+        .model_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| engine.model_id());
     eprintln!(
         "[kkama-rust] OpenAI-compatible server listening on http://{addr} (model={}, device={}, ctx={}, state={:.0} MB{mtp_tag}, init={:.1} ms)",
-        engine.model_id(),
+        model_id,
         engine.device_name(),
         scfg.max_ctx,
         engine.state_ram_mb(),
@@ -577,10 +585,16 @@ fn handle_connection<E: InferenceEngine>(
         return write_cors_preflight(stream);
     }
 
+    let model_id = scfg
+        .model_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| engine.model_id());
+
     if method == "GET" && path == "/health" {
         let json = serde_json::json!({
             "status": "ok",
-            "model": engine.model_id(),
+            "model": model_id,
             "device": engine.device_name(),
             "max_ctx": scfg.max_ctx,
             "cached_tokens": cached_tokens.len(),
@@ -595,7 +609,7 @@ fn handle_connection<E: InferenceEngine>(
             "object": "list",
             "data": [
                 {
-                    "id": engine.model_id(),
+                    "id": model_id,
                     "object": "model",
                     "created": now,
                     "owned_by": "kkama-rust"
@@ -745,9 +759,12 @@ fn handle_chat_completions<E: InferenceEngine>(
         .unwrap_or(scfg.default_max_tokens)
         .min(scfg.max_ctx - prompt_tokens.len());
     let seed = req.seed.unwrap_or_else(unix_now);
-    let model_name = req
-        .model
-        .unwrap_or_else(|| engine.model_id().to_string());
+    let model_name = req.model.unwrap_or_else(|| {
+        scfg.model_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| engine.model_id().to_string())
+    });
     let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
 
     let mut sampler = Sampler::new(temp, top_k, top_p, repeat_penalty, 64, seed);

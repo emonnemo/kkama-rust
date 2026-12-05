@@ -82,7 +82,7 @@ pub fn render_banner(
         Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Cyan)),
             Span::styled(
-                "Enter send · Shift+Enter newline · Shift+Tab mode · / cmd · @file · !sh · Ctrl+O details",
+                "Enter send · Shift+Enter newline · Shift+Tab mode · / cmd · @file · !sh · Ctrl+V image · Ctrl+O details",
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
